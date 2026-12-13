@@ -30,11 +30,6 @@ except Exception:
 if plugin_path not in sys.path:
     sys.path.append(plugin_path)
 
-try:
-    import backup_targets
-except Exception:
-    backup_targets = None
-
 def _load_local_module(module_name, module_file):
     """
     (module_or_None, err_or_None)
@@ -50,6 +45,22 @@ def _load_local_module(module_name, module_file):
         return mod, None
     except Exception as e:
         return None, str(e)
+
+def _load_backup_targets():
+    """从插件目录读取当前文件。面板进程会缓存同名模块，更新后仍可能是旧的。"""
+    path = os.path.join(plugin_path.rstrip("/"), "backup_targets.py")
+    mod_name = "aliyundrive_backup_targets"
+    sys.modules.pop(mod_name, None)
+    cached = sys.modules.get("backup_targets")
+    cached_file = getattr(cached, "__file__", "") or ""
+    if plugin_path.rstrip("/") in cached_file.replace("\\", "/"):
+        sys.modules.pop("backup_targets", None)
+    mod, err = _load_local_module(mod_name, path)
+    if mod is None:
+        print("加载 backup_targets 失败: {}".format(err))
+    return mod
+
+backup_targets = _load_backup_targets()
 
 try:
     import requests
@@ -1511,13 +1522,16 @@ class aliyundrive_backup_main:
     def _check_backup_dir(self, raw_path):
         if backup_targets is None:
             return False, "缺少 backup_targets 模块。"
-        ok, norm = backup_targets.normalize_backup_dir(raw_path)
+        normalize = getattr(backup_targets, "normalize_backup_dir", None)
+        if normalize is None:
+            return False, "目录备份组件未更新完整，请重新安装插件后再试"
+        ok, norm = normalize(raw_path)
         if not ok:
             return False, norm
         if not os.path.isdir(norm):
             return False, "目录不存在：{}".format(norm)
         real = os.path.realpath(norm)
-        ok_real, checked = backup_targets.normalize_backup_dir(real)
+        ok_real, checked = normalize(real)
         if not ok_real:
             return False, checked
         if not os.path.isdir(checked):
@@ -1551,10 +1565,12 @@ class aliyundrive_backup_main:
             if len(dirs) >= 400:
                 break
         cloud = ""
-        if backup_targets is not None:
-            allowed, _norm = backup_targets.normalize_backup_dir(path)
+        normalize = getattr(backup_targets, "normalize_backup_dir", None) if backup_targets else None
+        cloud_name = getattr(backup_targets, "backup_dir_cloud_name", None) if backup_targets else None
+        if normalize is not None and cloud_name is not None:
+            allowed, _norm = normalize(path)
             if allowed:
-                cloud = backup_targets.backup_dir_cloud_name(_server_ip(), path)
+                cloud = cloud_name(_server_ip(), path)
         return _public_return(True, "ok", {
             "path": path.replace("\\", "/"),
             "parent": parent.replace("\\", "/"),
@@ -1583,7 +1599,7 @@ class aliyundrive_backup_main:
                 "id": row.get("id"),
                 "path": path,
                 "name": row.get("name") or "",
-                "cloud_name": backup_targets.backup_dir_cloud_name(ip, path) if backup_targets else "",
+                "cloud_name": backup_targets.backup_dir_cloud_name(ip, path) if backup_targets and hasattr(backup_targets, "backup_dir_cloud_name") else "",
                 "create_time": row.get("create_time") or "",
             })
         return _public_return(True, "获取目录备份成功。", {"paths": items, "server_ip": ip})

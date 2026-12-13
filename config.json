@@ -2,7 +2,7 @@
   "title": "阿里云盘免费备份插件",
   "name": "aliyundrive_backup",
   "ps": "备份网站/数据库到阿里云盘（明心安备）",
-  "version": "1.4",
+  "version": "1.5",
   "author": "custom",
   "home": "https://www.aa1.cn",
   "date": "2026-12-13",
