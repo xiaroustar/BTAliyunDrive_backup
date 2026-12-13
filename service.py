@@ -31,7 +31,7 @@ except ImportError:
     sys.exit(1)
 
 try:
-    from aliyundrive_backup_main import aliyundrive_backup_main, _get_valid_token, _load_token, _server_ip, WebhookNotifier
+    from aliyundrive_backup_main import aliyundrive_backup_main, _get_valid_token, _load_token, _server_ip, WebhookNotifier, effective_exclude_dirs
     import backup_targets
 except ImportError:
     print("无法导入 aliyundrive_backup_main 模块")
@@ -586,9 +586,7 @@ def _run_backup(backup_main, notifier, only_kind="", only_target=""):
     if ext_map_str:
         ext_map = [line.strip() for line in ext_map_str.split('\n') if line.strip()]
     
-    exclude_dirs = []
-    if exclude_dirs_str:
-        exclude_dirs = [line.strip() for line in exclude_dirs_str.split('\n') if line.strip()]
+    exclude_dirs = effective_exclude_dirs(exclude_dirs_str)
     
     print("文件过滤配置 - 排除扩展名: {}, 排除目录: {}".format(ext_map, exclude_dirs))
     print("备份数量限制 - 站点: {}, 数据库: {}".format(site_keep if site_keep > 0 else '不限制', db_keep if db_keep > 0 else '不限制'))

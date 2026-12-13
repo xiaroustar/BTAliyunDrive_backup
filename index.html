@@ -382,9 +382,22 @@
                 <div class="aliyun-row" style="margin-top:15px;">
                   <span class="aliyun-label">排除目录：</span>
                   <div style="display:inline-block; width:100%; margin-top:5px;">
-                    <textarea id="aliyun-config-exclude-dirs" class="bt-input-text" rows="4" style="width:100%; max-width:500px;height:80px;" placeholder="node_modules&#10;.git&#10;.svn&#10;每行一个目录名"></textarea>
+                    <textarea id="aliyun-config-exclude-dirs" class="bt-input-text" rows="14" style="width:100%; max-width:500px; height:240px; line-height:1.6;" placeholder="每行一个目录名">node_modules
+.git
+.svn
+.hg
+__pycache__
+.cache
+cache
+.npm
+.yarn
+.next
+.nuxt
+.turbo
+.parcel-cache
+bower_components</textarea>
                     <div style="color:#666; font-size:12px; margin-top:5px;">
-                      排除指定名称的目录，每行一个（如：node_modules、.git、.svn）。针对站点备份生效。
+                      排除指定名称的目录，每行一个。没改过时默认跳过上面这些版本库和缓存目录。打包站点和目录时生效。
                     </div>
                   </div>
                 </div>
@@ -1481,7 +1494,7 @@
     $('#aliyun-config-db-keep').val('10');
     $('#aliyun-config-docker-keep').val('10');
     $('#aliyun-config-ext-map').val('');
-    $('#aliyun-config-exclude-dirs').val('');
+    $('#aliyun-config-exclude-dirs').val('node_modules\n.git\n.svn\n.hg\n__pycache__\n.cache\ncache\n.npm\n.yarn\n.next\n.nuxt\n.turbo\n.parcel-cache\nbower_components');
     applyWebhookConfig({
       webhook_enabled: '0',
       webhook_type: 'wecom',
@@ -1499,7 +1512,7 @@
       db_keep: '10',
       docker_keep: '10',
       ext_map: '',
-      exclude_dirs: '',
+      exclude_dirs: 'node_modules\n.git\n.svn\n.hg\n__pycache__\n.cache\ncache\n.npm\n.yarn\n.next\n.nuxt\n.turbo\n.parcel-cache\nbower_components',
       webhook_enabled: '0',
       webhook_type: 'wecom',
       webhook_url: '',

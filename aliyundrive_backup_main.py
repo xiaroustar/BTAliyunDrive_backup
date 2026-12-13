@@ -100,6 +100,34 @@ SERVER_ID_FILE = _state_file("server_id.json")
 
 BASE_URL = "https://openapi.alipan.com"  # 阿里云盘官方接口地址（用于文件上传等）
 PROXY_URL = "https://alipanbackup.openapi.apii.cn"  # 中转接口地址（用于授权登录）
+DEFAULT_EXCLUDE_DIRS = (
+    "node_modules",
+    ".git",
+    ".svn",
+    ".hg",
+    "__pycache__",
+    ".cache",
+    "cache",
+    ".npm",
+    ".yarn",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".parcel-cache",
+    "bower_components",
+)
+
+
+def default_exclude_dirs_text():
+    return "\n".join(DEFAULT_EXCLUDE_DIRS)
+
+
+def effective_exclude_dirs(raw):
+    """没保存过排除目录时，用上面的默认名单。一行一个目录名。"""
+    text = str(raw or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text or text == "None":
+        text = default_exclude_dirs_text()
+    return [line.strip() for line in text.split("\n") if line.strip()]
 UPDATE_HOST = "alipanbackup.openapi.apii.cn"
 UPDATE_KEEP = {"token.json", "server_id.json", "aliyundrive_backup.db"}
 UPDATE_MAX_BYTES = 20 * 1024 * 1024
@@ -2055,8 +2083,8 @@ class aliyundrive_backup_main:
             # 确保文本字段不为 None
             if ext_map is None or ext_map == 'None':
                 ext_map = ''
-            if exclude_dirs is None or exclude_dirs == 'None':
-                exclude_dirs = ''
+            if exclude_dirs is None or str(exclude_dirs).strip() in ("", "None"):
+                exclude_dirs = default_exclude_dirs_text()
             
             if webhook_type not in ("wecom", "generic"):
                 webhook_type = "wecom"
