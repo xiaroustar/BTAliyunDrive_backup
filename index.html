@@ -1104,7 +1104,7 @@ bower_components</textarea>
     var status = $checkbox.is(':checked') ? 1 : 0;
     api('sw_docker', {
       target_id: $checkbox.attr('data-target-id'),
-      name: $checkbox.attr('data-name'),
+      target_name: $checkbox.attr('data-name'),
       kind: $checkbox.attr('data-kind'),
       path: $checkbox.attr('data-path'),
       status: status

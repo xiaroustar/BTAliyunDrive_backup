@@ -1902,7 +1902,8 @@ class aliyundrive_backup_main:
         except Exception:
             return _public_return(False, "参数错误：status 非数字。")
         target_id = str(getattr(get, "target_id", "") or "").strip()
-        name = str(getattr(get, "name", "") or "").strip()
+        # 不能用 name：面板会把请求里的 name 当成插件名，项目名一传过去就变成「插件不存在」。
+        name = str(getattr(get, "target_name", "") or "").strip()
         kind = str(getattr(get, "kind", "") or "").strip()
         path = str(getattr(get, "path", "") or "").strip()
         if kind not in ("container", "compose", "volume") or not target_id or "\n" in target_id or "\x00" in target_id:
