@@ -1050,6 +1050,25 @@ def _ensure_panel_backup_channel():
     os.replace(tmp_file, lib_file)
 
 
+def _publish_plugin_icon():
+    """把插件目录里的 icon.png 拷到面板软件列表用的图标位置。"""
+    src = os.path.join(plugin_path.rstrip("/"), "icon.png")
+    if not os.path.isfile(src):
+        return
+    dst_dir = "/www/server/panel/BTPanel/static/img/soft_ico"
+    if not os.path.isdir(dst_dir):
+        return
+    dst = os.path.join(dst_dir, "ico-aliyundrive_backup.png")
+    if os.path.isfile(dst):
+        try:
+            if os.path.getsize(dst) == os.path.getsize(src):
+                return
+        except OSError:
+            pass
+    import shutil
+    shutil.copyfile(src, dst)
+
+
 class aliyundrive_backup_main:
     """
     宝塔第三方应用主类
@@ -1064,6 +1083,10 @@ class aliyundrive_backup_main:
             _ensure_panel_backup_channel()
         except Exception as e:
             print("注册阿里云盘备份通道失败: {}".format(e))
+        try:
+            _publish_plugin_icon()
+        except Exception as e:
+            print("恢复插件图标失败: {}".format(e))
 
     # ------------------ 通用 DB 工具 ------------------ #
     def Db(self, table):
@@ -1921,6 +1944,60 @@ class aliyundrive_backup_main:
             return _public_return(True, "已关闭 Docker 备份。")
         except Exception as e:
             return _public_return(False, "操作 Docker 备份失败: {}".format(e))
+
+    def sw_docker_batch(self, get):
+        """一次勾选或取消当前列表里的全部 Docker 目标。"""
+        try:
+            status = int(get.status)
+        except Exception:
+            return _public_return(False, "参数错误：status 非数字。")
+        if status not in (0, 1):
+            return _public_return(False, "参数错误：status 只能是 0 或 1。")
+        raw = getattr(get, "items", "") or "[]"
+        if not isinstance(raw, str):
+            raw = str(raw)
+        try:
+            items = json.loads(raw)
+        except Exception:
+            return _public_return(False, "Docker 列表格式不正确")
+        if not isinstance(items, list):
+            return _public_return(False, "Docker 列表格式不正确")
+        done = 0
+        failed = 0
+        for item in items:
+            if not isinstance(item, dict):
+                failed += 1
+                continue
+            target_id = str(item.get("target_id") or "").strip()
+            name = str(item.get("target_name") or "").strip()
+            kind = str(item.get("kind") or "").strip()
+            path = str(item.get("path") or "").strip()
+            if kind not in ("container", "compose", "volume") or not target_id or "\n" in target_id or "\x00" in target_id:
+                failed += 1
+                continue
+            if not name:
+                name = target_id.split(":", 1)[-1]
+            try:
+                self.Db("docker").where("target_id=?", target_id).delete()
+                if status == 1:
+                    date_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+                    added = self.Db("docker").add(
+                        "target_id,name,kind,path,create_time",
+                        (target_id, name, kind, path, date_time),
+                    )
+                    if isinstance(added, str) and added.startswith("error"):
+                        failed += 1
+                        continue
+                done += 1
+            except Exception:
+                failed += 1
+        if done == 0:
+            return _public_return(False, "没有勾选成功" if status == 1 else "没有取消成功")
+        action = "已开启" if status == 1 else "已关闭"
+        msg = "{} {} 个 Docker 备份".format(action, done)
+        if failed:
+            msg += "，{} 个失败".format(failed)
+        return _public_return(True, msg, {"done": done, "failed": failed})
 
     # ------------------ 面板备份通道 ------------------ #
     def upload_file(self, get=None, data_type=None):
@@ -3375,6 +3452,10 @@ except Exception as e:
                 return _public_return(True, "已是最新版本", {"version": current, "updated": False})
             url = str(data.get("download_url") or "").strip()
             written = _download_and_apply_update(url, plugin_path)
+            try:
+                _publish_plugin_icon()
+            except Exception:
+                pass
             new_version = _read_local_version()
             return _public_return(True, "已更新到 {}，请刷新页面".format(new_version), {
                 "version": new_version,

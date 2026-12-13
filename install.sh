@@ -20,10 +20,20 @@ keep_state()
     done
 }
 
+publish_icon()
+{
+    src="$install_path/icon.png"
+    dst="/www/server/panel/BTPanel/static/img/soft_ico/ico-aliyundrive_backup.png"
+    if [ -f "$src" ]; then
+        cp -f "$src" "$dst" 2>/dev/null || true
+    fi
+}
+
 # 安装
 Install()
 {
     keep_state
+    publish_icon
     echo '正在安装阿里云盘备份插件...'
     echo '================================================'
     echo '阿里云盘备份插件安装完成'

@@ -212,6 +212,8 @@
               </div>
               <div class="aliyun-row" style="margin-top:10px;">
                 <span class="aliyun-btn" id="aliyun-btn-refresh-docker">刷新列表</span>
+                <span class="aliyun-btn" id="aliyun-btn-docker-all" style="margin-left:8px;">一键全选</span>
+                <span class="aliyun-btn gray" id="aliyun-btn-docker-none" style="margin-left:8px;">取消全选</span>
               </div>
               <div id="aliyun-docker-hint" class="aliyun-row" style="margin-top:10px; color:#856404;"></div>
               <div class="aliyun-row" style="margin-top:15px;">
@@ -981,6 +983,33 @@ bower_components</textarea>
   }
 
   $('#aliyun-btn-refresh-docker').on('click', loadDocker);
+
+  function setAllDocker(status) {
+    var items = [];
+    $('.aliyun-docker-switch').each(function () {
+      var $checkbox = $(this);
+      items.push({
+        target_id: $checkbox.attr('data-target-id') || '',
+        target_name: $checkbox.attr('data-name') || '',
+        kind: $checkbox.attr('data-kind') || '',
+        path: $checkbox.attr('data-path') || ''
+      });
+    });
+    if (!items.length) {
+      layer && layer.msg ? layer.msg('当前没有可勾选的 Docker', { icon: 2 }) : alert('当前没有可勾选的 Docker');
+      return;
+    }
+    api('sw_docker_batch', { status: status, items: JSON.stringify(items) }, function (res) {
+      if (!res.status) {
+        layer && layer.msg ? layer.msg(res.msg || '操作失败', { icon: 2 }) : alert(res.msg || '操作失败');
+        return;
+      }
+      $('.aliyun-docker-switch').prop('checked', status === 1);
+      if (layer && layer.msg) layer.msg(res.msg || '操作成功', { icon: 1, time: 1200 });
+    });
+  }
+  $('#aliyun-btn-docker-all').on('click', function () { setAllDocker(1); });
+  $('#aliyun-btn-docker-none').on('click', function () { setAllDocker(0); });
 
   var pathBrowse = '/';
   var pathParent = '/';
