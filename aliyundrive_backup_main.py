@@ -30,6 +30,11 @@ except Exception:
 if plugin_path not in sys.path:
     sys.path.append(plugin_path)
 
+try:
+    import backup_targets
+except Exception:
+    backup_targets = None
+
 def _load_local_module(module_name, module_file):
     """
     (module_or_None, err_or_None)
@@ -67,12 +72,241 @@ mydb, _mydb_err = _load_local_module(
 )
 
 
-TOKEN_FILE = os.path.join(plugin_path, "token.json")
-SERVER_ID_FILE = os.path.join(plugin_path, "server_id.json")
+def _state_file(name):
+    legacy = plugin_path.rstrip("/")
+    if mydb and hasattr(mydb, "migrate_plugin_file"):
+        return mydb.migrate_plugin_file(name, legacy)
+    return os.path.join(legacy, name)
+
+
+def _db_file():
+    return _state_file("aliyundrive_backup.db")
+
+
+TOKEN_FILE = _state_file("token.json")
+SERVER_ID_FILE = _state_file("server_id.json")
 
 
 BASE_URL = "https://openapi.alipan.com"  # 阿里云盘官方接口地址（用于文件上传等）
 PROXY_URL = "https://alipanbackup.openapi.apii.cn"  # 中转接口地址（用于授权登录）
+UPDATE_HOST = "alipanbackup.openapi.apii.cn"
+UPDATE_KEEP = {"token.json", "server_id.json", "aliyundrive_backup.db"}
+UPDATE_MAX_BYTES = 20 * 1024 * 1024
+
+def _looks_like_ip(value):
+    text = str(value or "").strip()
+    if not text or " " in text or "/" in text:
+        return False
+    if text.count(".") == 3:
+        parts = text.split(".")
+        return all(part.isdigit() and 0 <= int(part) <= 255 for part in parts)
+    return text.count(":") >= 2
+
+
+def _server_ip():
+    """面板上的服务器 IP。云盘目录名用它，不用主机名。"""
+    if public is not None:
+        for name in ("GetLocalIp", "get_ip", "get_server_ip"):
+            func = getattr(public, name, None)
+            if not callable(func):
+                continue
+            try:
+                value = str(func() or "").strip()
+            except Exception:
+                value = ""
+            if _looks_like_ip(value):
+                return value
+    try:
+        with open("/www/server/panel/data/iplist.txt", "r", encoding="utf-8") as handle:
+            line = handle.readline().strip()
+        if _looks_like_ip(line):
+            return line
+    except Exception:
+        pass
+    try:
+        import socket
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(("114.114.114.114", 80))
+            value = sock.getsockname()[0]
+        finally:
+            sock.close()
+        if _looks_like_ip(value):
+            return value
+    except Exception:
+        pass
+    return "0.0.0.0"
+
+
+def _backup_clock(server_id=None):
+    """每天凌晨 2 点，分钟按服务器标识错开，避免多台同时上传。"""
+    import hashlib
+    ident = str(server_id if server_id is not None else _get_server_id() or "panel")
+    minute = int(hashlib.sha256(ident.encode("utf-8")).hexdigest()[:8], 16) % 60
+    return 2, minute
+
+
+def _panel_title(config_path=None):
+    """
+    宝塔面板别名，也就是浏览器标题。
+    保存在 /www/server/panel/config/config.json 的 title。
+    读不到时再用主机名。
+    """
+    path = config_path or "/www/server/panel/config/config.json"
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f) or {}
+        title = data.get("title")
+        if isinstance(title, str):
+            title = " ".join(title.replace("\r", " ").replace("\n", " ").split())
+            if title:
+                return title[:80]
+    except Exception:
+        pass
+    try:
+        import socket
+        return socket.gethostname() or ""
+    except Exception:
+        return ""
+
+def _version_parts(value):
+    parts = []
+    for item in str(value or "").strip().split("."):
+        digits = ""
+        for ch in item:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        parts.append(int(digits) if digits else 0)
+    return parts
+
+def _version_newer(latest, current):
+    left = _version_parts(latest)
+    right = _version_parts(current)
+    width = max(len(left), len(right))
+    left.extend([0] * (width - len(left)))
+    right.extend([0] * (width - len(right)))
+    return left > right
+
+def _read_local_version():
+    version = "1.0"
+    try:
+        info_file = os.path.join(plugin_path, "info.json")
+        with open(info_file, "r", encoding="utf-8") as f:
+            info_data = json.load(f) or {}
+        version = str(info_data.get("versions") or version)
+    except Exception:
+        pass
+    return version
+
+def _update_zip_members(zf):
+    files = []
+    for info in zf.infolist():
+        if info.is_dir():
+            continue
+        raw = (info.filename or "").replace("\\", "/")
+        parts = [part for part in raw.split("/") if part not in ("", ".")]
+        if not parts or any(part == ".." for part in parts):
+            raise ValueError("压缩包路径不安全")
+        if raw.startswith("/"):
+            raise ValueError("压缩包路径不安全")
+        files.append((info, parts))
+    if not files:
+        raise ValueError("压缩包是空的")
+    strip = None
+    if all(len(parts) > 1 for _, parts in files):
+        roots = {parts[0] for _, parts in files}
+        if len(roots) == 1:
+            strip = next(iter(roots))
+    selected = []
+    seen = set()
+    for info, parts in files:
+        if strip and parts[0] == strip:
+            parts = parts[1:]
+        if len(parts) != 1:
+            continue
+        name = parts[0]
+        if name in UPDATE_KEEP or name.startswith(".") or name in seen:
+            continue
+        lower = name.lower()
+        if lower.endswith((".db", ".pyc", ".tmp", ".log")):
+            continue
+        allowed = lower.endswith((".py", ".html", ".json", ".sh", ".md", ".txt", ".png", ".jpg")) or name.upper() == "LICENSE"
+        if not allowed:
+            continue
+        if info.file_size > 5 * 1024 * 1024:
+            raise ValueError("压缩包里的文件过大: {}".format(name))
+        selected.append((info, name))
+        seen.add(name)
+    if "aliyundrive_backup_main.py" not in seen or "info.json" not in seen:
+        raise ValueError("压缩包里没有插件主程序")
+    return selected
+
+def _apply_update_zip(zf, dest):
+    import shutil
+    import tempfile
+    members = _update_zip_members(zf)
+    dest_real = os.path.realpath(dest)
+    os.makedirs(dest_real, exist_ok=True)
+    stage = tempfile.mkdtemp(prefix=".update_", dir=dest_real)
+    written = []
+    try:
+        for info, name in members:
+            target = os.path.realpath(os.path.join(stage, name))
+            if not target.startswith(dest_real + os.sep):
+                raise ValueError("压缩包路径不安全")
+            with open(target, "wb") as handle:
+                handle.write(zf.read(info))
+            written.append(name)
+        for name in written:
+            os.replace(os.path.join(stage, name), os.path.join(dest_real, name))
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    return written
+
+def _check_update_url(url):
+    from urllib.parse import urlparse
+    parsed = urlparse(str(url or "").strip())
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or host != UPDATE_HOST:
+        raise ValueError("更新地址不在插件发布站")
+    if not parsed.path.lower().endswith(".zip"):
+        raise ValueError("更新包不是 zip")
+    return parsed.geturl()
+
+def _download_and_apply_update(url, dest):
+    import tempfile
+    import zipfile
+    checked = _check_update_url(url)
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".zip")
+    tmp_name = tmp.name
+    try:
+        total = 0
+        with requests.get(checked, stream=True, timeout=(10, 60), verify=True, allow_redirects=False) as resp:
+            if resp.status_code != 200:
+                raise ValueError("下载更新包失败，HTTP {}".format(resp.status_code))
+            for chunk in resp.iter_content(64 * 1024):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > UPDATE_MAX_BYTES:
+                    raise ValueError("更新包过大")
+                tmp.write(chunk)
+        tmp.close()
+        if total < 32:
+            raise ValueError("更新包内容不完整")
+        with zipfile.ZipFile(tmp_name) as zf:
+            return _apply_update_zip(zf, dest)
+    finally:
+        try:
+            tmp.close()
+        except Exception:
+            pass
+        try:
+            os.remove(tmp_name)
+        except Exception:
+            pass
 
 def _get_server_id():
     """
@@ -109,12 +343,37 @@ def _load_token():
         return None
 
 
-def _save_token(data):
+def _save_token(data, reset_drive=False):
     """
     保存 token，并在本地补充 expires_at / update_time 字段，便于后续自动刷新。
     data: 中转接口返回的 data，通常包含 access_token / refresh_token / expires_in 等。
+    reset_drive=True 用于重新扫码：丢掉上一账号缓存的 drive / 授权目录。
+    刷新 token 时中转接口经常不带回 drive 字段，默认合并本地已有值。
     """
     try:
+        if not isinstance(data, dict):
+            data = {}
+        preserve_keys = (
+            "refresh_token",
+            "default_drive_id",
+            "backup_drive_id",
+            "resource_drive_id",
+            "folder_id",
+            "effective_drive_id",
+            "drive_verified",
+        )
+        if reset_drive:
+            for key in preserve_keys:
+                if key != "refresh_token":
+                    data.pop(key, None)
+        else:
+            old = _load_token() or {}
+            if isinstance(old, dict):
+                for key in preserve_keys:
+                    new_val = data.get(key)
+                    old_val = old.get(key)
+                    if new_val in (None, "") and old_val not in (None, ""):
+                        data[key] = old_val
         now = int(time.time())
         # 兼容字符串/浮点类型
         expires_in = data.get("expires_in")
@@ -235,6 +494,449 @@ def _public_return(status, msg, data=None):
     return res
 
 
+# 阿里云盘除最后一片外，分片大小需一致。16MB 是 64KB 的整数倍，单文件最多 10000 片。
+UPLOAD_PART_SIZE = 16 * 1024 * 1024
+UPLOAD_PART_ALIGN = 64 * 1024
+UPLOAD_MAX_PARTS = 10000
+
+
+def _plan_upload_parts(file_size, part_size=UPLOAD_PART_SIZE, max_parts=UPLOAD_MAX_PARTS, align=UPLOAD_PART_ALIGN):
+    """返回 (分片数, 分片大小)。最后一片可以比分片大小短。"""
+    file_size = int(file_size or 0)
+    if file_size <= 0:
+        return 1, part_size
+    count = (file_size + part_size - 1) // part_size
+    if count <= max_parts:
+        return int(count), int(part_size)
+    part_size = (file_size + max_parts - 1) // max_parts
+    if align > 1 and part_size % align:
+        part_size = ((part_size + align - 1) // align) * align
+    count = (file_size + part_size - 1) // part_size
+    while count > max_parts:
+        part_size += align if align > 1 else 1
+        count = (file_size + part_size - 1) // part_size
+    return int(count), int(part_size)
+
+
+def _path_is_inside(root_real, target_real):
+    """target 的真实路径必须落在 root 内，避免符号链接把站外文件打进压缩包。"""
+    root_real = os.path.normcase(os.path.abspath(root_real))
+    target_real = os.path.normcase(os.path.abspath(target_real))
+    try:
+        return os.path.commonpath([root_real, target_real]) == root_real
+    except ValueError:
+        return False
+
+
+def _normalize_ext_set(ext_map):
+    if isinstance(ext_map, set):
+        return ext_map
+    result = set()
+    for item in ext_map or []:
+        text = str(item).strip().lower()
+        if text.startswith("."):
+            text = text[1:]
+        if text:
+            result.add(text)
+    return result
+
+
+def _safe_text(value):
+    try:
+        return str(value).encode("utf-8", errors="replace").decode("utf-8", errors="replace")
+    except Exception:
+        return ""
+
+
+def _resp_err_text(resp):
+    try:
+        err_json = resp.json()
+        return "code={}, message={}".format(err_json.get("code"), err_json.get("message") or err_json.get("msg"))
+    except Exception:
+        try:
+            return resp.text
+        except Exception:
+            return ""
+
+
+def _bearer_headers(access_token):
+    return {
+        "Authorization": "Bearer {}".format(access_token),
+        "Content-Type": "application/json;charset=utf-8",
+    }
+
+
+def _flag_on(value, default=False):
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if text in ("", "none"):
+        return default
+    return text in ("1", "true", "on", "yes")
+
+
+def _clip_utf8(text, limit):
+    raw = str(text or "").replace("\r", "").replace("\x00", "")
+    encoded = raw.encode("utf-8")
+    if len(encoded) <= limit:
+        return raw
+    clipped = encoded[:max(0, limit - 3)].decode("utf-8", errors="ignore")
+    return clipped + "..."
+
+
+def validate_webhook_url(url):
+    """只接受 http/https，避免把通知打到 file 或其他本地协议。"""
+    url = str(url or "").strip()
+    if not url:
+        return False, "Webhook 地址为空"
+    if len(url) > 2000:
+        return False, "Webhook 地址过长"
+    if any(ch in url for ch in ("\r", "\n", "\x00", " ")):
+        return False, "Webhook 地址不能包含空格或换行"
+    try:
+        from urllib.parse import urlparse
+        parsed = urlparse(url)
+    except Exception:
+        return False, "Webhook 地址无法解析"
+    if parsed.scheme not in ("http", "https"):
+        return False, "Webhook 地址只支持 http 或 https"
+    if not parsed.hostname:
+        return False, "Webhook 地址缺少主机名"
+    return True, url
+
+
+def mask_webhook_url(url):
+    """日志里只留主机和路径，去掉 key 等查询参数。"""
+    try:
+        from urllib.parse import urlparse, urlunparse
+        parsed = urlparse(str(url or "").strip())
+        if not parsed.scheme or not parsed.netloc:
+            return "(invalid url)"
+        return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
+    except Exception:
+        return "(invalid url)"
+
+
+class WebhookNotifier(object):
+    """
+    备份通知。
+    - 失败、异常、警告立刻发送，避免长任务结束前无人知道
+    - 成功先攒着，结束时合并成一条，避免企业微信每分钟 20 条的限制
+    - 任务结束再发一条汇总
+    - 通知本身失败只打日志，不影响备份结果
+    """
+
+    def __init__(self, settings):
+        self.settings = settings or {}
+        self.items = []
+        self.successes = []
+        self.failures = []
+        self.exceptions = []
+        self.warnings = []
+        self.started = time.time()
+        self._finished = False
+        self._url_warned = False
+        self._last_http = 0
+        self.transport = None
+        self.host = _panel_title()
+
+    @classmethod
+    def from_main(cls, backup_main):
+        def raw(key, default):
+            return backup_main._get_config_value(key, default)
+
+        kind = str(raw("webhook_type", "wecom") or "wecom").strip()
+        if kind not in ("wecom", "generic"):
+            kind = "wecom"
+        return cls({
+            "enabled": _flag_on(raw("webhook_enabled", "0"), False),
+            "type": kind,
+            "url": str(raw("webhook_url", "") or "").strip(),
+            "on_success": _flag_on(raw("webhook_on_success", "1"), True),
+            "on_failure": _flag_on(raw("webhook_on_failure", "1"), True),
+            "on_exception": _flag_on(raw("webhook_on_exception", "1"), True),
+            "on_summary": _flag_on(raw("webhook_on_summary", "1"), True),
+            "mention_all": _flag_on(raw("webhook_mention_all", "0"), False),
+        })
+
+    def _ready(self):
+        if not self.settings.get("enabled"):
+            return False
+        ok, _url = validate_webhook_url(self.settings.get("url"))
+        if ok:
+            return True
+        if not self._url_warned:
+            self._url_warned = True
+            print("Webhook 已启用但地址无效，跳过通知")
+        return False
+
+    def record(self, level, title, content, target="", target_type=""):
+        if not self.settings.get("enabled"):
+            return
+        item = {
+            "level": level,
+            "title": title,
+            "content": _clip_utf8(content, 800),
+            "target": str(target or ""),
+            "target_type": str(target_type or ""),
+        }
+        self.items.append(item)
+        if level == "success":
+            self.successes.append(item)
+            return
+        if level == "warning":
+            self.warnings.append(item)
+            if self.settings.get("on_failure"):
+                self._send_item(item, mention=True)
+            return
+        if level == "exception":
+            self.exceptions.append(item)
+            if self.settings.get("on_exception"):
+                self._send_item(item, mention=True)
+            return
+        self.failures.append(item)
+        if self.settings.get("on_failure"):
+            self._send_item(item, mention=True)
+
+    def finish(self):
+        if self._finished:
+            return
+        self._finished = True
+        if not self.settings.get("enabled") or not self._ready():
+            return
+        if self.successes and self.settings.get("on_success"):
+            self._send_success_batch()
+        if self.settings.get("on_summary"):
+            self._send_summary()
+
+    def _send_item(self, item, mention=False):
+        event = {
+            "success": "backup_success",
+            "failure": "backup_failure",
+            "exception": "backup_exception",
+            "warning": "backup_warning",
+        }.get(item.get("level"), "backup_notice")
+        self._send(
+            item.get("level"),
+            event,
+            item.get("title"),
+            item.get("content"),
+            item.get("target"),
+            item.get("target_type"),
+            mention=mention,
+        )
+
+    def _send_success_batch(self):
+        lines = []
+        for item in self.successes:
+            target = item.get("target") or "未命名"
+            detail = item.get("content") or ""
+            lines.append("- {} {}".format(target, detail).strip())
+        groups = _split_lines(lines, 1400)
+        total = len(groups)
+        for index, group in enumerate(groups, 1):
+            title = "备份成功（{}）".format(len(self.successes))
+            if total > 1:
+                title = "备份成功（{}，{}/{}）".format(len(self.successes), index, total)
+            self._send("success", "backup_success", title, "\n".join(group), target_type="job", mention=False)
+
+    def _send_summary(self):
+        elapsed = max(0, int(time.time() - self.started))
+        minutes, seconds = divmod(elapsed, 60)
+        fail_lines = []
+        for item in self.failures + self.exceptions:
+            target = item.get("target") or "任务"
+            detail = _clip_utf8(item.get("content") or item.get("title") or "", 120)
+            fail_lines.append("- {}：{}".format(target, detail))
+        extra_note = ""
+        if len(fail_lines) > 15:
+            extra_note = "\n另有 {} 条未展开".format(len(fail_lines) - 15)
+            fail_lines = fail_lines[:15]
+        if self.failures or self.exceptions:
+            title = "备份任务结束（有失败）"
+        elif self.warnings:
+            title = "备份任务结束（有警告）"
+        elif self.successes:
+            title = "备份任务结束（全部成功）"
+        else:
+            title = "备份任务结束（本次没有备份）"
+        content = "耗时：{}分{}秒\n成功：{}\n失败：{}\n异常：{}\n警告：{}".format(
+            minutes, seconds, len(self.successes), len(self.failures), len(self.exceptions), len(self.warnings)
+        )
+        if fail_lines:
+            content += "\n失败项：\n" + "\n".join(fail_lines) + extra_note
+        warn_lines = []
+        for item in self.warnings[:5]:
+            target = item.get("target") or "任务"
+            detail = _clip_utf8(item.get("content") or item.get("title") or "", 120)
+            warn_lines.append("- {}：{}".format(target, detail))
+        if warn_lines:
+            content += "\n警告项：\n" + "\n".join(warn_lines)
+        elif not self.items:
+            content += "\n没有启用的站点或数据库备份。"
+        self._send(
+            "summary",
+            "backup_summary",
+            title,
+            content,
+            target_type="job",
+            mention=False,
+            extra={
+                "success": len(self.successes),
+                "failure": len(self.failures),
+                "exception": len(self.exceptions),
+                "warning": len(self.warnings),
+                "elapsed_seconds": elapsed,
+            },
+        )
+
+    def _send(self, level, event, title, content, target="", target_type="", mention=False, extra=None):
+        if not self._ready():
+            return False, "通知未启用或地址无效"
+        content = _clip_utf8(content, 1500)
+        now_text = time.strftime("%Y-%m-%d %H:%M:%S")
+        if self.settings.get("type") == "wecom":
+            lines = []
+            if self.host:
+                lines.append("主机：{}".format(self.host))
+            if target:
+                lines.append("对象：{}".format(target))
+            if content:
+                lines.append(content)
+            lines.append("时间：{}".format(now_text))
+            text = _clip_utf8("【阿里云盘备份】{}\n{}".format(title, "\n".join(lines)), 1900)
+            body = {"msgtype": "text", "text": {"content": text}}
+            if mention and self.settings.get("mention_all"):
+                body["text"]["mentioned_list"] = ["@all"]
+        else:
+            body = {
+                "source": "aliyundrive_backup",
+                "event": event,
+                "level": level,
+                "title": title,
+                "content": content,
+                "host": self.host,
+                "time": now_text,
+                "target": target,
+                "target_type": target_type,
+            }
+            if extra:
+                body["detail"] = extra
+        try:
+            ok, msg = self._deliver(body)
+        except Exception as e:
+            ok, msg = False, str(e)
+        if ok:
+            print("Webhook 已发送：{}".format(title))
+        else:
+            print("Webhook 发送失败：{} ({})".format(title, _clip_utf8(msg, 300)))
+        return ok, msg
+
+    def _deliver(self, body):
+        if self.transport is not None:
+            return self.transport(body)
+        if requests is None:
+            return False, "未安装 requests，无法发送 Webhook"
+        self._pace()
+        last = "发送失败"
+        for attempt in range(2):
+            try:
+                resp = self._request(body)
+                ok, msg, retry = self._interpret(resp)
+                if ok:
+                    return True, "ok"
+                last = msg
+                if not retry or attempt == 1:
+                    return False, msg
+            except Exception as e:
+                last = str(e)
+                if attempt == 1:
+                    return False, last
+            time.sleep(3)
+        return False, last
+
+    def _pace(self):
+        """企业微信机器人大约每分钟 20 条，发送间隔至少 3 秒。"""
+        wait = 3.0 - (time.time() - self._last_http)
+        if self._last_http and wait > 0:
+            time.sleep(wait)
+        self._last_http = time.time()
+
+    def _request(self, body):
+        payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        headers = {"Content-Type": "application/json; charset=utf-8"}
+        url = self.settings.get("url")
+        try:
+            return requests.post(url, data=payload, headers=headers, timeout=(5, 10), verify=True, allow_redirects=False)
+        except requests.exceptions.SSLError:
+            if self.settings.get("type") == "wecom":
+                raise
+            print("通用 Webhook 证书校验失败，改为不校验证书重试一次：{}".format(mask_webhook_url(url)))
+            return requests.post(url, data=payload, headers=headers, timeout=(5, 10), verify=False, allow_redirects=False)
+
+    def _interpret(self, resp):
+        if self.settings.get("type") == "wecom":
+            data = {}
+            try:
+                data = resp.json() or {}
+            except Exception:
+                data = {}
+            errcode = data.get("errcode")
+            if resp.status_code == 200 and errcode == 0:
+                return True, "ok", False
+            retry = errcode == 45009 or resp.status_code == 429
+            return False, "企业微信 errcode={} errmsg={} http={}".format(
+                errcode, data.get("errmsg"), resp.status_code
+            ), retry
+        if 200 <= resp.status_code < 300:
+            return True, "ok", False
+        return False, "Webhook HTTP {} {}".format(resp.status_code, _clip_utf8(getattr(resp, "text", ""), 180)), resp.status_code == 429
+
+
+def _split_lines(lines, max_bytes):
+    groups = []
+    current = []
+    current_len = 0
+    for line in lines:
+        line_len = len(str(line).encode("utf-8")) + 1
+        if current and current_len + line_len > max_bytes:
+            groups.append(current)
+            current = [line]
+            current_len = line_len
+        else:
+            current.append(line)
+            current_len += line_len
+    if current:
+        groups.append(current)
+    return groups or [[]]
+
+
+def _webhook_settings_from_get(get):
+    """校验并整理要写入 conf 的通知配置。出错时返回 (None, msg)。"""
+    enabled = "1" if _flag_on(getattr(get, "webhook_enabled", "0"), False) else "0"
+    kind = str(getattr(get, "webhook_type", None) or "wecom").strip()
+    if kind not in ("wecom", "generic"):
+        return None, "不支持的 Webhook 类型"
+    url = str(getattr(get, "webhook_url", "") or "").strip()
+    if enabled == "1" and not url:
+        return None, "启用通知时必须填写 Webhook 地址"
+    if url:
+        ok, url_or_err = validate_webhook_url(url)
+        if not ok:
+            return None, url_or_err
+        url = url_or_err
+    return {
+        "webhook_enabled": enabled,
+        "webhook_type": kind,
+        "webhook_url": url,
+        "webhook_on_success": "1" if _flag_on(getattr(get, "webhook_on_success", "1"), True) else "0",
+        "webhook_on_failure": "1" if _flag_on(getattr(get, "webhook_on_failure", "1"), True) else "0",
+        "webhook_on_exception": "1" if _flag_on(getattr(get, "webhook_on_exception", "1"), True) else "0",
+        "webhook_on_summary": "1" if _flag_on(getattr(get, "webhook_on_summary", "1"), True) else "0",
+        "webhook_mention_all": "1" if _flag_on(getattr(get, "webhook_mention_all", "0"), False) else "0",
+    }, None
+
+
 class _DummySql(object):
     """当 mydb 加载失败时的降级对象，避免插件直接崩溃，并返回明确错误信息。"""
     def __init__(self, err):
@@ -269,6 +971,46 @@ class _DummySql(object):
         return None
 
 
+def _ensure_panel_backup_channel():
+    """
+    写入面板云存储列表。计划任务里的网站、数据库、目录，以及走这条通道的 Docker 备份，
+    才能在「备份到」里选中阿里云盘。
+    """
+    lib_file = "/www/server/panel/data/libList.conf"
+    if not os.path.isfile(lib_file):
+        return
+    try:
+        with open(lib_file, "r", encoding="utf-8") as handle:
+            raw = handle.read().strip()
+        data = json.loads(raw) if raw else []
+    except Exception:
+        return
+    if not isinstance(data, list):
+        return
+    for item in data:
+        if isinstance(item, dict) and item.get("opt") == "aliyundrive_backup":
+            return
+    data.append({
+        "name": "阿里云盘",
+        "type": "计划任务",
+        "ps": "将网站、数据库、目录和 Docker 备份上传到阿里云盘",
+        "status": True,
+        "opt": "aliyundrive_backup",
+        "module": "aliyundrive_backup",
+        "script": "aliyundrive_backup",
+        "help": "https://www.aa1.cn",
+        "key": "",
+        "secret": "",
+        "bucket": "BTBackup",
+        "domain": "",
+        "check": ["/www/server/panel/plugin/aliyundrive_backup/aliyundrive_backup_main.py"],
+    })
+    tmp_file = lib_file + ".aliyundrive.tmp"
+    with open(tmp_file, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, ensure_ascii=False, indent=2)
+    os.replace(tmp_file, lib_file)
+
+
 class aliyundrive_backup_main:
     """
     宝塔第三方应用主类
@@ -279,6 +1021,10 @@ class aliyundrive_backup_main:
             self._db = _DummySql(_mydb_err or "mydb.Sql 不存在")
         else:
             self._db = mydb.Sql()
+        try:
+            _ensure_panel_backup_channel()
+        except Exception as e:
+            print("注册阿里云盘备份通道失败: {}".format(e))
 
     # ------------------ 通用 DB 工具 ------------------ #
     def Db(self, table):
@@ -287,13 +1033,38 @@ class aliyundrive_backup_main:
         """
         return self._db.table(table)
 
-    # 内部工具：确保 token 中带有 default_drive_id（如没有，则调用 user/getDriveInfo 获取）
+    def _probe_drive_file(self, access_token, drive_id, file_id):
+        """
+        确认 file_id 是否在该 drive 上。
+        返回 True / False / None。None 表示网络或服务异常，不能当成「不在这个盘」。
+        """
+        if requests is None or not access_token or not drive_id or not file_id:
+            return None
+        try:
+            url = BASE_URL + "/adrive/v1.0/openFile/get"
+            resp = requests.post(
+                url,
+                headers=_bearer_headers(access_token),
+                json={"drive_id": drive_id, "file_id": file_id},
+                timeout=10,
+            )
+            if resp.status_code == 200:
+                return True
+            # 401 无法判断目录在哪个盘；403/404 才说明这个 drive 不包含该文件
+            if resp.status_code == 401:
+                return None
+            if resp.status_code in (400, 403, 404):
+                return False
+            return None
+        except Exception:
+            return None
+
+    # 内部工具：确保 token 中带有可用的 effective_drive_id
     def _ensure_drive_info(self, token_info):
         if not token_info:
             return None, _public_return(False, "尚未登录，请先扫码登录。")
 
-        drive_id = token_info.get("default_drive_id") or token_info.get("effective_drive_id")
-        if drive_id:
+        if token_info.get("drive_verified") and token_info.get("effective_drive_id"):
             return token_info, None
 
         access_token = token_info.get("access_token")
@@ -305,22 +1076,13 @@ class aliyundrive_backup_main:
 
         try:
             url = BASE_URL + "/adrive/v1.0/user/getDriveInfo"
-            headers = {
-                "Authorization": "Bearer {}".format(access_token),
-                "Content-Type": "application/json;charset=utf-8"
-            }
-            resp = requests.post(url, headers=headers, json={}, timeout=10)
+            resp = requests.post(url, headers=_bearer_headers(access_token), json={}, timeout=10)
             if resp.status_code != 200:
-                try:
-                    err_text = resp.text
-                except Exception:
-                    err_text = ""
                 return None, _public_return(
                     False,
-                    "获取用户 drive 信息失败，HTTP 状态码: {}，响应: {}".format(resp.status_code, err_text)
+                    "获取用户 drive 信息失败，HTTP 状态码: {}，响应: {}".format(resp.status_code, _resp_err_text(resp))
                 )
             info = resp.json()
-            # 缓存常用字段，方便后续使用
             default_drive_id = info.get("default_drive_id")
             backup_drive_id = info.get("backup_drive_id")
             resource_drive_id = info.get("resource_drive_id")
@@ -331,17 +1093,36 @@ class aliyundrive_backup_main:
             token_info["resource_drive_id"] = resource_drive_id
             token_info["folder_id"] = folder_id
 
-            # 计算一个“实际使用”的 drive：
-            # - 若用户授权了某个文件夹（style=folder），该 folder 一般在 backup/resource 盘上
-            #   优先使用 backup_drive_id / resource_drive_id；
-            # - 否则，退回 default_drive_id。
+            candidates = []
+            for drive_id in (info.get("drive_id"), backup_drive_id, resource_drive_id, default_drive_id):
+                if drive_id and drive_id not in candidates:
+                    candidates.append(drive_id)
+
             effective_drive_id = None
             if folder_id:
-                effective_drive_id = backup_drive_id or resource_drive_id or default_drive_id
+                # 授权的是某个文件夹时，folder_id 只在其中一个盘上有效，不能默认猜备份盘
+                probe_unknown = False
+                for drive_id in candidates:
+                    probed = self._probe_drive_file(access_token, drive_id, folder_id)
+                    if probed is True:
+                        effective_drive_id = drive_id
+                        break
+                    if probed is None:
+                        probe_unknown = True
+                if not effective_drive_id:
+                    if probe_unknown:
+                        return None, _public_return(False, "未能确认授权目录所在网盘（网络或登录状态异常），请稍后重试。")
+                    return None, _public_return(
+                        False,
+                        "已授权文件夹，但在备份盘、资源库和默认盘中都找不到该目录，请重新扫码并确认授权目录。"
+                    )
             else:
                 effective_drive_id = default_drive_id or backup_drive_id or resource_drive_id
-            token_info["effective_drive_id"] = effective_drive_id
+                if not effective_drive_id:
+                    return None, _public_return(False, "未获取到 drive_id，请稍后重试。")
 
+            token_info["effective_drive_id"] = effective_drive_id
+            token_info["drive_verified"] = True
             _save_token(token_info)
             return token_info, None
         except Exception as e:
@@ -438,18 +1219,18 @@ class aliyundrive_backup_main:
             status = data.get("status")
 
             if status == "LoginSuccess":
-                existing_token = _load_token()
-                if existing_token and existing_token.get("access_token"):
-                    return _public_return(
-                        True,
-                        "已登录，无需重复换取 token。",
-                        {"login_status": status}
-                    )
-
-                # 登录成功时才会返回 authCode
+                # 有新的 authCode 时必须换票。本地已有 token 不能挡住重新扫码（更换授权目录 / 账号）。
+                # 没有 authCode 时，才把已保存的 token 当作同一次登录的重复轮询。
                 auth_code = data.get("authCode") or data.get("code")
                 if not auth_code:
-                    return _public_return(False, "登录成功但未拿到 auth_code，请对照文档调整字段。", data)
+                    existing_token = _load_token()
+                    if existing_token and existing_token.get("access_token"):
+                        return _public_return(
+                            True,
+                            "已登录，无需重复换取 token。",
+                            {"login_status": status}
+                        )
+                    return _public_return(False, "登录成功但未拿到 auth_code，请重新扫码。", data)
 
                 # 通过中转接口获取 access_token
                 token_url = PROXY_URL + "/oauth/access_token"
@@ -487,7 +1268,7 @@ class aliyundrive_backup_main:
                 t_data = token_result.get("data", {})
                 if not t_data.get("access_token"):
                     return _public_return(False, "换取 access_token 失败: 返回数据中缺少 access_token")
-                save_res = _save_token(t_data)
+                save_res = _save_token(t_data, reset_drive=True)
                 if not save_res["status"]:
                     return save_res
 
@@ -663,14 +1444,26 @@ class aliyundrive_backup_main:
         if public is None:
             return _public_return(False, "服务器缺少 public 模块，无法读取站点列表。")
 
+        sites = None
         try:
-            sites = public.M('sites').field('id,name,edate,path,status,ps').select()
-        except Exception as e:
-            return _public_return(False, "读取站点列表失败: {}".format(e))
+            sites = public.M('sites').field('id,name,path,ps,project_type').select()
+        except Exception:
+            sites = None
+        if isinstance(sites, str) or not isinstance(sites, list):
+            try:
+                sites = public.M('sites').field('id,name,edate,path,status,ps').select()
+            except Exception as e:
+                return _public_return(False, "读取站点列表失败: {}".format(e))
+        if isinstance(sites, str) or not isinstance(sites, list):
+            return _public_return(False, "读取站点列表失败: {}".format(sites))
 
         data = []
         for item in sites:
+            if not isinstance(item, dict):
+                continue
             tmp = dict(item)
+            if not tmp.get("project_type"):
+                tmp["project_type"] = "PHP"
             # 使用 select() 方法（兼容性更好）
             res_list = self.Db('web').where('sites_id=?', tmp['id']).select()
             if res_list and isinstance(res_list, list) and len(res_list) > 0:
@@ -713,6 +1506,122 @@ class aliyundrive_backup_main:
                 return _public_return(True, "已关闭站点备份。")
             except Exception as e:
                 return _public_return(False, "关闭站点备份失败: {}".format(e))
+
+    # ------------------ 目录备份 ------------------ #
+    def _check_backup_dir(self, raw_path):
+        if backup_targets is None:
+            return False, "缺少 backup_targets 模块。"
+        ok, norm = backup_targets.normalize_backup_dir(raw_path)
+        if not ok:
+            return False, norm
+        if not os.path.isdir(norm):
+            return False, "目录不存在：{}".format(norm)
+        real = os.path.realpath(norm)
+        ok_real, checked = backup_targets.normalize_backup_dir(real)
+        if not ok_real:
+            return False, checked
+        if not os.path.isdir(checked):
+            return False, "目录不存在：{}".format(checked)
+        return True, checked
+
+    def list_local_dir(self, get):
+        """给目录选择器列出子目录。浏览系统目录可以，添加备份时才会拒绝。"""
+        raw = getattr(get, "path", None) or "/"
+        text = str(raw).strip().replace("\\", "/") or "/"
+        if not text.startswith("/") or "\x00" in text or ".." in text.split("/"):
+            return _public_return(False, "目录路径无效")
+        path = "/" if text == "/" else os.path.realpath(text)
+        if not os.path.isdir(path):
+            return _public_return(False, "目录不存在：{}".format(path))
+        parent = "/" if path == "/" else os.path.dirname(path.rstrip("/")) or "/"
+        dirs = []
+        try:
+            names = sorted(os.listdir(path))
+        except Exception as exc:
+            return _public_return(False, "无法读取目录：{}".format(exc))
+        for name in names:
+            if not name or name.startswith("."):
+                continue
+            full = os.path.join(path, name)
+            try:
+                if os.path.isdir(full):
+                    dirs.append({"name": name, "path": full.replace("\\", "/")})
+            except OSError:
+                continue
+            if len(dirs) >= 400:
+                break
+        cloud = ""
+        if backup_targets is not None:
+            allowed, _norm = backup_targets.normalize_backup_dir(path)
+            if allowed:
+                cloud = backup_targets.backup_dir_cloud_name(_server_ip(), path)
+        return _public_return(True, "ok", {
+            "path": path.replace("\\", "/"),
+            "parent": parent.replace("\\", "/"),
+            "dirs": dirs,
+            "cloud_name": cloud,
+            "server_ip": _server_ip(),
+        })
+
+    def path_bak(self, get):
+        """已添加的目录备份。"""
+        try:
+            rows = self.Db("path").select()
+        except Exception as exc:
+            return _public_return(False, "读取目录备份失败: {}".format(exc))
+        if isinstance(rows, str):
+            return _public_return(False, "读取目录备份失败: {}".format(rows))
+        if not isinstance(rows, list):
+            rows = []
+        ip = _server_ip()
+        items = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            path = str(row.get("path") or "")
+            items.append({
+                "id": row.get("id"),
+                "path": path,
+                "name": row.get("name") or "",
+                "cloud_name": backup_targets.backup_dir_cloud_name(ip, path) if backup_targets else "",
+                "create_time": row.get("create_time") or "",
+            })
+        return _public_return(True, "获取目录备份成功。", {"paths": items, "server_ip": ip})
+
+    def add_path(self, get):
+        """添加一个目录，之后的自动备份会打包它。"""
+        if backup_targets is None:
+            return _public_return(False, "缺少 backup_targets 模块。")
+        ok, path = self._check_backup_dir(getattr(get, "path", ""))
+        if not ok:
+            return _public_return(False, path)
+        name = path.rstrip("/").split("/")[-1] or "dir"
+        try:
+            existing = self.Db("path").where("path=?", path).select()
+        except Exception as exc:
+            return _public_return(False, "读取目录备份失败: {}".format(exc))
+        if isinstance(existing, list) and existing:
+            return _public_return(False, "这个目录已经在备份列表里")
+        date_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+        added = self.Db("path").add("path,name,create_time", (path, name, date_time))
+        if isinstance(added, str) and added.startswith("error"):
+            return _public_return(False, "添加目录备份失败: {}".format(added))
+        cloud = backup_targets.backup_dir_cloud_name(_server_ip(), path)
+        return _public_return(True, "已添加目录备份，云盘目录为 {}".format(cloud), {"path": path, "cloud_name": cloud})
+
+    def del_path(self, get):
+        """从备份列表移除目录，不删除云盘上已有的文件。"""
+        if backup_targets is None:
+            return _public_return(False, "缺少 backup_targets 模块。")
+        ok, path = backup_targets.normalize_backup_dir(getattr(get, "path", ""))
+        if not ok:
+            path = str(getattr(get, "path", "") or "").strip()
+        if not path:
+            return _public_return(False, "缺少目录路径")
+        deleted = self.Db("path").where("path=?", path).delete()
+        if isinstance(deleted, str) and deleted.startswith("error"):
+            return _public_return(False, "移除目录备份失败: {}".format(deleted))
+        return _public_return(True, "已移除目录备份")
 
     # ------------------ 数据库备份相关 ------------------ #
     def db_bak(self, get):
@@ -798,7 +1707,7 @@ class aliyundrive_backup_main:
         """确保 database 表存在（兼容旧版本 mydb.py）"""
         try:
             import sqlite3
-            db_file = os.path.join(plugin_path, 'aliyundrive_backup.db')
+            db_file = _db_file()
             if os.path.exists(db_file):
                 conn = sqlite3.connect(db_file)
                 c = conn.cursor()
@@ -872,7 +1781,7 @@ class aliyundrive_backup_main:
         """确保 conf 表存在（兼容旧版本 mydb.py）"""
         try:
             import sqlite3
-            db_file = os.path.join(plugin_path, 'aliyundrive_backup.db')
+            db_file = _db_file()
             if os.path.exists(db_file):
                 conn = sqlite3.connect(db_file)
                 c = conn.cursor()
@@ -923,6 +1832,157 @@ class aliyundrive_backup_main:
             import traceback
             return _public_return(False, "保存数据库配置失败: {} - {}".format(e, traceback.format_exc()))
 
+    # ------------------ Docker 备份 ------------------ #
+    def docker_bak(self, get):
+        """列出本机容器和 Compose 项目，并标出是否已加入备份。"""
+        if backup_targets is None:
+            return _public_return(False, "缺少 backup_targets 模块。")
+        targets, err = backup_targets.discover_docker()
+        enabled = {}
+        try:
+            rows = self.Db("docker").select()
+        except Exception:
+            rows = []
+        if isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, dict) and row.get("target_id"):
+                    enabled[row.get("target_id")] = row
+        for item in targets:
+            item["backup_status"] = 1 if item.get("target_id") in enabled else 0
+        return _public_return(True, err or "获取 Docker 列表成功。", {"targets": targets, "hint": err})
+
+    def sw_docker(self, get):
+        """开启或关闭一个容器 / Compose 项目的备份。"""
+        try:
+            status = int(get.status)
+        except Exception:
+            return _public_return(False, "参数错误：status 非数字。")
+        target_id = str(getattr(get, "target_id", "") or "").strip()
+        name = str(getattr(get, "name", "") or "").strip()
+        kind = str(getattr(get, "kind", "") or "").strip()
+        path = str(getattr(get, "path", "") or "").strip()
+        if kind not in ("container", "compose", "volume") or not target_id or "\n" in target_id or "\x00" in target_id:
+            return _public_return(False, "参数错误：Docker 备份目标无效。")
+        if not name:
+            name = target_id.split(":", 1)[-1]
+        try:
+            self.Db("docker").where("target_id=?", target_id).delete()
+            if status == 1:
+                date_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+                added = self.Db("docker").add("target_id,name,kind,path,create_time", (target_id, name, kind, path, date_time))
+                if isinstance(added, str) and added.startswith("error"):
+                    return _public_return(False, "开启 Docker 备份失败: {}".format(added))
+                return _public_return(True, "已开启 Docker 备份。")
+            return _public_return(True, "已关闭 Docker 备份。")
+        except Exception as e:
+            return _public_return(False, "操作 Docker 备份失败: {}".format(e))
+
+    # ------------------ 面板备份通道 ------------------ #
+    def upload_file(self, get=None, data_type=None):
+        """
+        面板计划任务备份网站、数据库、目录、Docker 后调用。
+        只负责把已经打好的本地文件传到阿里云盘，不删除本地文件。
+        """
+        if backup_targets is None:
+            return _public_return(False, "缺少 backup_targets 模块。")
+        filename, folder = backup_targets.parse_panel_upload_args(get, data_type)
+        if not filename or not os.path.isfile(filename):
+            return _public_return(False, "上传文件不存在: {}".format(filename or ""))
+        parent_id, err = self._panel_backup_folder(folder)
+        if not parent_id:
+            return _public_return(False, err or "无法准备云盘目录")
+        success, msg, result = self.upload_file_to_drive(
+            filename,
+            parent_file_id=parent_id,
+            file_name=os.path.basename(filename),
+        )
+        if success:
+            return _public_return(True, "上传成功", result)
+        return _public_return(False, msg or "上传失败")
+
+    def delete_file(self, filename=None, data_type=None):
+        """按文件名删除面板备份通道里的云端文件。"""
+        if backup_targets is None:
+            return _public_return(False, "缺少 backup_targets 模块。")
+        name, folder = backup_targets.parse_panel_upload_args(filename, data_type)
+        base_name = os.path.basename(str(name or "").replace("\\", "/"))
+        if not base_name:
+            return _public_return(False, "缺少要删除的文件名。")
+        parent_id, err = self._panel_backup_folder(folder, create=False)
+        if not parent_id:
+            return _public_return(False, err or "云盘目录不存在")
+        ok, msg, items = self.list_drive_items(parent_id, file_type="file")
+        if not ok:
+            return _public_return(False, msg or "列出云端文件失败")
+        deleted = 0
+        for item in items or []:
+            if item.get("name") == base_name and item.get("file_id"):
+                success, del_msg = self.delete_file_in_drive(item.get("file_id"))
+                if not success:
+                    return _public_return(False, del_msg or "删除失败")
+                deleted += 1
+        if deleted:
+            return _public_return(True, "已删除 {} 个文件".format(deleted))
+        return _public_return(False, "云端没有找到文件 {}".format(base_name))
+
+    def get_list(self, path=None):
+        """给面板备份文件列表用的目录列举。path 形如 /docker 或 docker。"""
+        folder = "site"
+        if isinstance(path, str) and path.strip("/"):
+            folder = backup_targets.panel_backup_folder(path.strip("/").split("/")[0]) if backup_targets else "other"
+        elif path is not None and not isinstance(path, str):
+            raw = getattr(path, "path", None) or getattr(path, "folder", None) or ""
+            if raw and backup_targets:
+                folder = backup_targets.panel_backup_folder(str(raw).strip("/").split("/")[0])
+        parent_id, err = self._panel_backup_folder(folder, create=False)
+        if not parent_id:
+            return {"path": "/" + folder, "list": [], "msg": err or ""}
+        ok, msg, items = self.list_drive_items(parent_id, file_type="file")
+        rows = []
+        if ok:
+            for item in items or []:
+                rows.append({
+                    "name": item.get("name"),
+                    "type": "F",
+                    "size": item.get("size"),
+                    "time": item.get("updated_at") or item.get("created_at"),
+                    "download": item.get("file_id"),
+                })
+        return {"path": "/" + folder, "list": rows, "msg": "" if ok else msg}
+
+    def _panel_backup_folder(self, folder, create=True):
+        """BTBackup/panel/<类型> 的 file_id。create=False 时目录不存在就返回空。"""
+        token_info, token_err = _get_valid_token(auto_refresh=True)
+        if token_err or not token_info:
+            return None, token_err.get("msg") if token_err else "尚未登录"
+        token_info, drive_err = self._ensure_drive_info(token_info)
+        if not token_info or (drive_err and not drive_err.get("status")):
+            return None, drive_err.get("msg") if drive_err else "获取 drive 信息失败"
+        parent = token_info.get("folder_id") or "root"
+        drive_id = token_info.get("effective_drive_id") or token_info.get("default_drive_id")
+        root_name = "BTBackup"
+        try:
+            custom = self._get_config_value("backup_folder", "BTBackup")
+            if custom:
+                root_name = custom
+        except Exception:
+            pass
+        root_id, err = self.ensure_drive_folder(parent, root_name, drive_id=drive_id)
+        if not root_id:
+            return None, err
+        panel_id, err = self.ensure_drive_folder(root_id, "panel", drive_id=drive_id)
+        if not panel_id:
+            return None, err
+        if not create:
+            ok, _msg, items = self.list_drive_items(panel_id, drive_id=drive_id, file_type="folder")
+            if not ok:
+                return None, _msg
+            for item in items or []:
+                if item.get("name") == folder and item.get("file_id"):
+                    return item.get("file_id"), ""
+            return None, "目录不存在"
+        return self.ensure_drive_folder(panel_id, folder, drive_id=drive_id)
+
     # ------------------ 偏好设置相关 ------------------ #
     def my_config(self, get):
         """
@@ -935,12 +1995,21 @@ class aliyundrive_backup_main:
             # 获取各项配置
             site_keep = self._get_config_value('site_keep', '10')
             db_keep = self._get_config_value('db_keep', '10')
+            docker_keep = self._get_config_value('docker_keep', '10')
             ext_map = self._get_config_value('ext_map', '')
             exclude_dirs = self._get_config_value('exclude_dirs', '')
+            webhook_enabled = self._get_config_value('webhook_enabled', '0')
+            webhook_type = self._get_config_value('webhook_type', 'wecom')
+            webhook_url = self._get_config_value('webhook_url', '')
+            webhook_on_success = self._get_config_value('webhook_on_success', '1')
+            webhook_on_failure = self._get_config_value('webhook_on_failure', '1')
+            webhook_on_exception = self._get_config_value('webhook_on_exception', '1')
+            webhook_on_summary = self._get_config_value('webhook_on_summary', '1')
+            webhook_mention_all = self._get_config_value('webhook_mention_all', '0')
             
-            # 打印调试信息
-            print("读取配置 - site_keep: {}, db_keep: {}, ext_map: {}, exclude_dirs: {}".format(
-                site_keep, db_keep, ext_map, exclude_dirs
+            # 打印调试信息（地址里带 key，不打印）
+            print("读取配置 - site_keep: {}, db_keep: {}, webhook_enabled: {}, webhook_type: {}".format(
+                site_keep, db_keep, webhook_enabled, webhook_type
             ))
             
             if site_keep is None or site_keep == '' or site_keep == 'None':
@@ -956,9 +2025,16 @@ class aliyundrive_backup_main:
                 db_keep = '10'
             else:
                 try:
-                    int(db_keep)  # 验证是否为数字，包括 0
+                    int(db_keep)
                 except (ValueError, TypeError):
                     db_keep = '10'
+            if docker_keep is None or docker_keep == '' or docker_keep == 'None':
+                docker_keep = '10'
+            else:
+                try:
+                    int(docker_keep)
+                except (ValueError, TypeError):
+                    docker_keep = '10'
             
             # 确保文本字段不为 None
             if ext_map is None or ext_map == 'None':
@@ -966,11 +2042,22 @@ class aliyundrive_backup_main:
             if exclude_dirs is None or exclude_dirs == 'None':
                 exclude_dirs = ''
             
+            if webhook_type not in ("wecom", "generic"):
+                webhook_type = "wecom"
             return _public_return(True, "获取配置成功", {
                 "site_keep": str(site_keep),
                 "db_keep": str(db_keep),
+                "docker_keep": str(docker_keep),
                 "ext_map": str(ext_map) if ext_map else '',
-                "exclude_dirs": str(exclude_dirs) if exclude_dirs else ''
+                "exclude_dirs": str(exclude_dirs) if exclude_dirs else '',
+                "webhook_enabled": "1" if _flag_on(webhook_enabled, False) else "0",
+                "webhook_type": webhook_type,
+                "webhook_url": str(webhook_url or ""),
+                "webhook_on_success": "1" if _flag_on(webhook_on_success, True) else "0",
+                "webhook_on_failure": "1" if _flag_on(webhook_on_failure, True) else "0",
+                "webhook_on_exception": "1" if _flag_on(webhook_on_exception, True) else "0",
+                "webhook_on_summary": "1" if _flag_on(webhook_on_summary, True) else "0",
+                "webhook_mention_all": "1" if _flag_on(webhook_mention_all, False) else "0",
             })
         except Exception as e:
             import traceback
@@ -987,8 +2074,12 @@ class aliyundrive_backup_main:
             # 获取参数
             site_keep = get.site_keep if hasattr(get, 'site_keep') else None
             db_keep = get.db_keep if hasattr(get, 'db_keep') else None
+            docker_keep = get.docker_keep if hasattr(get, 'docker_keep') else None
             ext_map = get.ext_map if hasattr(get, 'ext_map') else ''
             exclude_dirs = get.exclude_dirs if hasattr(get, 'exclude_dirs') else ''
+            webhook_settings, webhook_err = _webhook_settings_from_get(get)
+            if webhook_err:
+                return _public_return(False, webhook_err)
             
             # 转换为字符串，避免类型问题
             # 注意：'0' 是有效值（表示不限制），不应该被替换
@@ -1005,16 +2096,25 @@ class aliyundrive_backup_main:
                 db_keep = str(db_keep).strip()
                 if db_keep == '' or db_keep == 'None':
                     db_keep = '10'
+            if docker_keep is None:
+                docker_keep = '10'
+            else:
+                docker_keep = str(docker_keep).strip()
+                if docker_keep == '' or docker_keep == 'None':
+                    docker_keep = '10'
             
             # 验证参数
             try:
                 site_keep_int = int(site_keep)
                 db_keep_int = int(db_keep)
+                docker_keep_int = int(docker_keep)
                 
                 if site_keep_int < 0 or site_keep_int > 999:
                     return _public_return(False, "站点备份保留数量必须在 0-999 之间")
                 if db_keep_int < 0 or db_keep_int > 999:
                     return _public_return(False, "数据库备份保留数量必须在 0-999 之间")
+                if docker_keep_int < 0 or docker_keep_int > 999:
+                    return _public_return(False, "Docker 备份保留数量必须在 0-999 之间")
             except ValueError:
                 return _public_return(False, "参数格式错误，数字字段必须为整数")
             
@@ -1022,20 +2122,21 @@ class aliyundrive_backup_main:
             configs = {
                 'site_keep': str(site_keep),
                 'db_keep': str(db_keep),
+                'docker_keep': str(docker_keep),
                 'ext_map': str(ext_map) if ext_map else '',
                 'exclude_dirs': str(exclude_dirs) if exclude_dirs else ''
             }
+            configs.update(webhook_settings)
             
-            # 打印调试信息
-            print("保存配置 - site_keep: {}, db_keep: {}, ext_map: {}, exclude_dirs: {}".format(
-                configs['site_keep'], configs['db_keep'], configs['ext_map'], configs['exclude_dirs']
+            print("保存配置 - site_keep: {}, db_keep: {}, webhook_enabled: {}, webhook_type: {}".format(
+                configs['site_keep'], configs['db_keep'], configs['webhook_enabled'], configs['webhook_type']
             ))
             
             saved_count = 0
             # 使用 SQLite 的 INSERT OR REPLACE 语句，更可靠
             try:
                 import sqlite3
-                db_file = os.path.join(plugin_path, 'aliyundrive_backup.db')
+                db_file = _db_file()
                 conn = sqlite3.connect(db_file)
                 c = conn.cursor()
                 
@@ -1044,7 +2145,8 @@ class aliyundrive_backup_main:
                         # 使用 INSERT OR REPLACE 确保唯一性（conf 表的 key 字段是 UNIQUE）
                         c.execute("INSERT OR REPLACE INTO conf (key, val) VALUES (?, ?)", (key, val))
                         saved_count += 1
-                        print("保存配置项 {} = {}".format(key, val))
+                        shown = val if key != "webhook_url" else "(已隐藏)"
+                        print("保存配置项 {} = {}".format(key, shown))
                     except Exception as e:
                         print("保存配置 {} 时出错: {}".format(key, e))
                         import traceback
@@ -1066,6 +2168,40 @@ class aliyundrive_backup_main:
             import traceback
             return _public_return(False, "保存配置失败: {} - {}".format(e, traceback.format_exc()))
 
+    def test_webhook(self, get):
+        """按页面上当前填写的地址发一条测试通知，不要求先保存，也不 @所有人。"""
+        if requests is None:
+            return _public_return(False, "服务器未安装 requests 模块，请先安装后重试。")
+        kind = getattr(get, "webhook_type", None) or "wecom"
+        kind = str(kind).strip()
+        if kind not in ("wecom", "generic"):
+            return _public_return(False, "不支持的 Webhook 类型")
+        ok, url_or_err = validate_webhook_url(getattr(get, "webhook_url", ""))
+        if not ok:
+            return _public_return(False, url_or_err)
+        notifier = WebhookNotifier({
+            "enabled": True,
+            "type": kind,
+            "url": url_or_err,
+            "on_success": True,
+            "on_failure": True,
+            "on_exception": True,
+            "on_summary": True,
+            "mention_all": False,
+        })
+        sent, msg = notifier._send(
+            "success",
+            "webhook_test",
+            "Webhook 测试",
+            "这是一条测试通知。收到后说明地址可用；正式备份会按勾选的事件发送。",
+            target="测试",
+            target_type="job",
+            mention=False,
+        )
+        if sent:
+            return _public_return(True, "测试通知已发送，请到接收端确认。")
+        return _public_return(False, "测试通知发送失败：{}".format(msg))
+
     def _get_config_value(self, key, default=''):
         """
         获取配置值
@@ -1073,16 +2209,20 @@ class aliyundrive_backup_main:
         try:
             # 确保 conf 表存在
             self._ensure_conf_table()
+            quiet = key in ("mysql_root", "webhook_url")
             res_list = self.Db('conf').where('key=?', key).select()
-            print("获取配置值 {} - 查询结果: {}".format(key, res_list))
+            if not quiet:
+                print("获取配置值 {} - 查询结果: {}".format(key, res_list))
             
             if res_list and isinstance(res_list, list) and len(res_list) > 0:
                 item = res_list[0]
-                print("获取配置值 {} - 第一条记录: {}".format(key, item))
+                if not quiet:
+                    print("获取配置值 {} - 第一条记录: {}".format(key, item))
                 
                 if isinstance(item, dict):
                     val = item.get('val', default)
-                    print("获取配置值 {} - 从字典获取 val: {}".format(key, val))
+                    if not quiet:
+                        print("获取配置值 {} - 从字典获取 val: {}".format(key, val))
                     # 如果值是 None，返回默认值
                     if val is None:
                         return default
@@ -1095,11 +2235,13 @@ class aliyundrive_backup_main:
                         val = item[1]  # 如果只有两列，第二列是 val
                     else:
                         return default
-                    print("获取配置值 {} - 从列表获取 val: {}".format(key, val))
+                    if not quiet:
+                        print("获取配置值 {} - 从列表获取 val: {}".format(key, val))
                     if val is None:
                         return default
                     return str(val)
-            print("获取配置值 {} - 未找到记录，返回默认值: {}".format(key, default))
+            if not quiet:
+                print("获取配置值 {} - 未找到记录，返回默认值: {}".format(key, default))
             return default
         except Exception as e:
             print("获取配置值 {} 时出错: {}".format(key, e))
@@ -1119,7 +2261,16 @@ class aliyundrive_backup_main:
         try:
             cron = public.M('crontab').where('name=?', self.cron_title).find()
             is_cron = 1 if cron else 0
-            return _public_return(True, "查询成功", {"is_cron": is_cron, "cron_title": self.cron_title})
+            hour, minute = _backup_clock()
+            if cron:
+                self._apply_backup_clock(cron, hour, minute)
+            return _public_return(True, "查询成功", {
+                "is_cron": is_cron,
+                "cron_title": self.cron_title,
+                "hour": hour,
+                "minute": minute,
+                "schedule": "{:02d}:{:02d}".format(hour, minute),
+            })
         except Exception as e:
             return _public_return(False, "检查计划任务失败: {}".format(e))
 
@@ -1131,9 +2282,15 @@ class aliyundrive_backup_main:
             return _public_return(False, "服务器缺少 public 模块，无法创建计划任务。")
         try:
             import crontab
+            hour, minute = _backup_clock()
             res = public.M('crontab').where('name=?', self.cron_title).find()
             if res:
-                return _public_return(False, "无需重复设置!")
+                self._apply_backup_clock(res, hour, minute)
+                return _public_return(True, "自动备份已在每天 {:02d}:{:02d} 执行".format(hour, minute), {
+                    "hour": hour,
+                    "minute": minute,
+                    "schedule": "{:02d}:{:02d}".format(hour, minute),
+                })
             data = {
                 'name': self.cron_title,
                 'type': 'day',
@@ -1141,8 +2298,8 @@ class aliyundrive_backup_main:
                 'sBody': 'btpython /www/server/panel/plugin/aliyundrive_backup/service.py',
                 'backupTo': 'localhost',
                 'sType': 'toShell',
-                'hour': 2,
-                'minute': 30,
+                'hour': hour,
+                'minute': minute,
                 'week': '',
                 'sName': '',
                 'urladdress': '',
@@ -1155,9 +2312,76 @@ class aliyundrive_backup_main:
             # 同时创建 token 刷新任务（每小时执行一次）
             self._ensure_token_refresh_task()
             
-            return _public_return(True, "操作成功!")
+            return _public_return(True, "已设置每天 {:02d}:{:02d} 自动备份".format(hour, minute), {
+                "hour": hour,
+                "minute": minute,
+                "schedule": "{:02d}:{:02d}".format(hour, minute),
+            })
         except Exception as e:
             return _public_return(False, "创建计划任务失败: {}".format(e))
+
+    def _apply_backup_clock(self, cron, hour, minute):
+        """把仍停在旧的 02:30 的任务改到这台机器自己的分钟。"""
+        if not isinstance(cron, dict) or public is None:
+            return
+        try:
+            current_hour = int(cron.get("hour") if cron.get("hour") not in (None, "") else -1)
+            current_minute = int(cron.get("minute") if cron.get("minute") not in (None, "") else -1)
+        except (TypeError, ValueError):
+            return
+        if not (current_hour == 2 and current_minute == 30 and minute != 30):
+            return
+        cron_id = cron.get("id")
+        if not cron_id:
+            return
+        try:
+            public.M("crontab").where("id=?", cron_id).setField("hour", hour)
+            public.M("crontab").where("id=?", cron_id).setField("minute", minute)
+            import crontab
+            crontab.crontab().sync_to_crond(cron_id)
+        except Exception as exc:
+            print("调整备份时间失败: {}".format(exc))
+
+    def backup_now(self, get):
+        """把一个站点或一个目录放进面板任务队列，马上备份。"""
+        if public is None:
+            return _public_return(False, "服务器缺少 public 模块，无法创建任务。")
+        kind = str(getattr(get, "kind", "") or "").strip()
+        service = os.path.join(plugin_path.rstrip("/"), "service.py")
+        if not os.path.isfile(service):
+            return _public_return(False, "找不到备份脚本")
+        if kind == "site":
+            try:
+                sites_id = int(getattr(get, "sites_id", 0) or 0)
+            except (TypeError, ValueError):
+                return _public_return(False, "站点参数错误")
+            if sites_id <= 0:
+                return _public_return(False, "站点参数错误")
+            try:
+                site = public.M("sites").where("id=?", sites_id).find()
+            except Exception as exc:
+                return _public_return(False, "读取站点失败: {}".format(exc))
+            if not site:
+                return _public_return(False, "站点不存在")
+            site_name = site.get("name") if isinstance(site, dict) else str(sites_id)
+            shell = "btpython {} --only site --id {}".format(service, sites_id)
+            title = "立即备份站点 {}".format(site_name)
+        elif kind == "path":
+            ok, path = self._check_backup_dir(getattr(get, "path", ""))
+            if not ok:
+                return _public_return(False, path)
+            import base64
+            encoded = base64.b64encode(path.encode("utf-8")).decode("ascii")
+            shell = "btpython {} --only path --path-b64 {}".format(service, encoded)
+            title = "立即备份目录 {}".format(path)
+        else:
+            return _public_return(False, "只能立即备份站点或目录")
+        try:
+            import panelTask
+            panelTask.bt_task().create_task(title, 0, shell)
+        except Exception as exc:
+            return _public_return(False, "创建备份任务失败: {}".format(exc))
+        return _public_return(True, "已开始备份，完成后会发通知")
     
     def _ensure_token_refresh_task(self):
         """
@@ -1259,66 +2483,76 @@ except Exception as e:
         """获取当前时间字符串"""
         return time.strftime(format_str, time.localtime())
 
-    def GetFileList(self, path, file_list, ext_map=None, exclude_dirs=None):
+    def GetFileList(self, path, file_list, ext_map=None, exclude_dirs=None, base_root=None, visited=None):
         """
-        递归获取目录下所有文件（排除指定扩展名和目录）
-        ext_map: 排除的扩展名列表，如 ['log', 'png']
+        递归获取目录下所有文件（排除指定扩展名和目录）。
+        不跟随跑到备份根目录之外的符号链接，并用 inode 挡住目录环。
+        ext_map: 排除的扩展名列表，如 ['log', 'png']，大小写不敏感
         exclude_dirs: 排除的目录名列表，如 ['node_modules', '.git']
         """
-        if ext_map is None:
-            ext_map = []
-        if exclude_dirs is None:
-            exclude_dirs = []
+        ext_map = _normalize_ext_set(ext_map)
+        if not isinstance(exclude_dirs, set):
+            exclude_dirs = set(str(item).strip() for item in (exclude_dirs or []) if str(item).strip())
+        if base_root is None:
+            base_root = os.path.realpath(path)
+        if visited is None:
+            visited = set()
+            try:
+                st_root = os.stat(base_root)
+                visited.add((st_root.st_dev, st_root.st_ino))
+            except OSError:
+                pass
         try:
             if not os.path.exists(path):
-                print("路径不存在: {}".format(path))
+                print("路径不存在: {}".format(_safe_text(path)))
                 return
             if not os.path.isdir(path):
-                print("路径不是目录: {}".format(path))
+                print("路径不是目录: {}".format(_safe_text(path)))
                 return
-            files = os.listdir(path)
-            for file in files:
-                file_path = os.path.join(path, file)
+            try:
+                names = os.listdir(path)
+            except (OSError, PermissionError) as e:
+                print("GetFileList 访问路径 {} 时出错: {}".format(_safe_text(path), _safe_text(e)))
+                return
+            for name in names:
+                file_path = os.path.join(path, name)
                 try:
                     if os.path.isdir(file_path):
-                        # 检查是否在排除目录列表中
-                        dir_name = os.path.basename(file_path)
-                        if dir_name in exclude_dirs:
+                        if name in exclude_dirs:
                             continue
-                        # 递归处理子目录
-                        self.GetFileList(file_path, file_list, ext_map, exclude_dirs)
-                    else:
-                        # 只添加文件，排除指定扩展名
-                        ext = os.path.splitext(file)[1].lstrip('.')
+                        real_dir = os.path.realpath(file_path)
+                        if not _path_is_inside(base_root, real_dir):
+                            print("跳过指向备份目录之外的目录: {}".format(_safe_text(file_path)))
+                            continue
+                        try:
+                            st = os.stat(real_dir)
+                            key = (st.st_dev, st.st_ino)
+                        except OSError as e:
+                            print("跳过无法访问的目录: {} ({})".format(_safe_text(file_path), _safe_text(e)))
+                            continue
+                        if key in visited:
+                            print("跳过已访问过的目录（避免符号链接成环）: {}".format(_safe_text(file_path)))
+                            continue
+                        visited.add(key)
+                        self.GetFileList(file_path, file_list, ext_map, exclude_dirs, base_root, visited)
+                    elif os.path.isfile(file_path):
+                        real_file = os.path.realpath(file_path)
+                        if not _path_is_inside(base_root, real_file):
+                            print("跳过指向备份目录之外的文件: {}".format(_safe_text(file_path)))
+                            continue
+                        ext = os.path.splitext(name)[1].lstrip(".").lower()
                         if ext in ext_map:
                             continue
                         file_list.append(file_path)
                 except (OSError, PermissionError) as e:
-                    # 跳过无权限访问的文件/目录
-                    try:
-                        safe_path = file_path.encode('utf-8', errors='replace').decode('utf-8', errors='replace')
-                        safe_msg = str(e).encode('utf-8', errors='replace').decode('utf-8', errors='replace')
-                        print("跳过无权限访问的路径: {} ({})".format(safe_path, safe_msg))
-                    except:
-                        print("跳过无权限访问的路径")
+                    print("跳过无权限访问的路径: {} ({})".format(_safe_text(file_path), _safe_text(e)))
                     continue
-        except (OSError, PermissionError) as e:
-            try:
-                safe_path = path.encode('utf-8', errors='replace').decode('utf-8', errors='replace')
-                safe_msg = str(e).encode('utf-8', errors='replace').decode('utf-8', errors='replace')
-                print("GetFileList 访问路径 {} 时出错: {}".format(safe_path, safe_msg))
-            except:
-                print("GetFileList 访问路径时出错")
         except Exception as e:
-            try:
-                safe_msg = str(e).encode('utf-8', errors='replace').decode('utf-8', errors='replace')
-                print("GetFileList 异常: {}".format(safe_msg))
-            except:
-                print("GetFileList 异常")
+            print("GetFileList 异常: {}".format(_safe_text(e)))
             try:
                 import traceback
                 traceback.print_exc()
-            except:
+            except Exception:
                 pass
 
     def Zip(self, sfile, dfile, ext_map=None, exclude_dirs=None):
@@ -1333,8 +2567,15 @@ except Exception as e:
             import zipfile
             filelists = []
             if os.path.isdir(sfile):
-                # 获取目录下所有文件（应用过滤规则）
-                self.GetFileList(sfile, filelists, ext_map, exclude_dirs)
+                # 获取目录下所有文件（应用过滤规则），并记住根目录真实路径
+                base_root = os.path.realpath(sfile)
+                visited = set()
+                try:
+                    st_root = os.stat(base_root)
+                    visited.add((st_root.st_dev, st_root.st_ino))
+                except OSError:
+                    pass
+                self.GetFileList(sfile, filelists, ext_map, exclude_dirs, base_root, visited)
                 # 使用绝对路径，确保路径替换正确
                 base_path = os.path.abspath(sfile)
             else:
@@ -1367,7 +2608,7 @@ except Exception as e:
                 print("无法写入目标文件 {}: {}".format(dfile, e))
                 return False
 
-            f = zipfile.ZipFile(dfile, 'w', zipfile.ZIP_DEFLATED)
+            f = zipfile.ZipFile(dfile, 'w', zipfile.ZIP_DEFLATED, allowZip64=True)
             success_count = 0
             skip_count = 0
             for item in filelists:
@@ -1472,68 +2713,145 @@ except Exception as e:
             return False
 
     # ------------------ 文件管理相关 ------------------ #
-    def list_files_in_folder(self, parent_file_id, drive_id=None, file_type='file'):
+    def _resolve_drive_access(self, drive_id=None):
+        """返回 (access_token, drive_id, err)。err 为空表示成功。"""
+        token_info, token_err = _get_valid_token(auto_refresh=True)
+        if token_err or not token_info:
+            return None, None, token_err.get("msg") if token_err else "尚未登录，请先扫码登录"
+        token_info, drive_err = self._ensure_drive_info(token_info)
+        if not token_info or (drive_err and not drive_err.get("status")):
+            return None, None, drive_err.get("msg") if drive_err else "获取 drive 信息失败"
+        access_token = token_info.get("access_token")
+        if drive_id is None:
+            drive_id = token_info.get("effective_drive_id") or token_info.get("default_drive_id")
+        if not access_token or not drive_id:
+            return None, None, "未获取到 drive_id 或 access_token"
+        return access_token, drive_id, None
+
+    def _post_drive(self, url, body, timeout=30):
         """
-        列出指定目录下的文件
-        parent_file_id: 父目录 ID
-        drive_id: drive_id（可选）
-        file_type: 'file' 或 'folder'，默认 'file'
-        返回: (success, msg, files_list)
+        带登录态 POST。access_token 过期时刷新并重试一次。
+        返回 (resp, err_msg)，err_msg 为空表示拿到了 HTTP 响应。
+        """
+        if requests is None:
+            return None, "服务器未安装 requests 模块"
+        token_info, token_err = _get_valid_token(auto_refresh=True)
+        if token_err or not token_info or not token_info.get("access_token"):
+            return None, token_err.get("msg") if token_err else "尚未登录，请先扫码登录"
+        try:
+            resp = requests.post(url, headers=_bearer_headers(token_info.get("access_token")), json=body, timeout=timeout)
+        except Exception as e:
+            return None, str(e)
+        if resp.status_code != 401:
+            return resp, None
+        token_info, token_err = _get_valid_token(auto_refresh=True, force_refresh=True)
+        if token_err or not token_info or not token_info.get("access_token"):
+            return None, token_err.get("msg") if token_err else "Token 已过期，请重新扫码登录"
+        try:
+            resp = requests.post(url, headers=_bearer_headers(token_info.get("access_token")), json=body, timeout=timeout)
+        except Exception as e:
+            return None, str(e)
+        return resp, None
+
+    def list_drive_items(self, parent_file_id, drive_id=None, file_type=None):
+        """
+        分页列出目录下的全部条目。
+        file_type: 'file' / 'folder' / None
+        返回: (success, msg, items)
         """
         if requests is None:
             return False, "服务器未安装 requests 模块", None
-        
-        token_info = _load_token()
-        if not token_info:
-            return False, "尚未登录，请先扫码登录", None
-        
-        access_token = token_info.get("access_token")
-        if not access_token:
-            return False, "token 信息中缺少 access_token", None
-        
-        token_info, drive_err = self._ensure_drive_info(token_info)
-        if drive_err and not drive_err["status"]:
-            return False, drive_err.get("msg"), None
-        
-        if drive_id is None:
-            drive_id = token_info.get("effective_drive_id") or token_info.get("default_drive_id")
-        
-        if not drive_id:
-            return False, "未获取到 drive_id", None
-        
-        try:
-            headers = {
-                "Authorization": "Bearer {}".format(access_token),
-                "Content-Type": "application/json;charset=utf-8"
-            }
-            
-            list_url = BASE_URL + "/adrive/v1.0/openFile/list"
-            list_body = {
+        _access_token, drive_id, err = self._resolve_drive_access(drive_id)
+        if err:
+            return False, err, None
+
+        items = []
+        marker = ""
+        seen_markers = set()
+        list_url = BASE_URL + "/adrive/v1.0/openFile/list"
+        for _page in range(200):
+            body = {
                 "drive_id": drive_id,
                 "parent_file_id": parent_file_id,
                 "limit": 100,
-                "type": file_type,
                 "order_by": "updated_at",
-                "order_direction": "DESC"
+                "order_direction": "DESC",
             }
-            
-            list_resp = requests.post(list_url, headers=headers, json=list_body, timeout=30)
+            if file_type:
+                body["type"] = file_type
+            if marker:
+                body["marker"] = marker
+            list_resp, post_err = self._post_drive(list_url, body, timeout=30)
+            if post_err:
+                return False, "列出文件异常: {}".format(post_err), None
             if list_resp.status_code != 200:
-                err_msg = ""
-                try:
-                    err_json = list_resp.json()
-                    err_code = err_json.get("code")
-                    err_message = err_json.get("message")
-                    err_msg = "code={}, message={}".format(err_code, err_message)
-                except:
-                    err_msg = list_resp.text
-                return False, "列出文件失败，HTTP 状态码: {}，响应: {}".format(list_resp.status_code, err_msg), None
-            
-            list_data = list_resp.json()
-            items = list_data.get("items", [])
-            return True, "获取文件列表成功", items
-        except Exception as e:
-            return False, "列出文件异常: {}".format(e), None
+                return False, "列出文件失败，HTTP 状态码: {}，响应: {}".format(
+                    list_resp.status_code, _resp_err_text(list_resp)
+                ), None
+            data = list_resp.json()
+            items.extend(data.get("items") or [])
+            next_marker = data.get("next_marker") or ""
+            if not next_marker or next_marker in seen_markers:
+                break
+            seen_markers.add(next_marker)
+            marker = next_marker
+        return True, "获取文件列表成功", items
+
+    def list_files_in_folder(self, parent_file_id, drive_id=None, file_type='file'):
+        """
+        列出指定目录下的文件（会翻页，直到没有 next_marker）。
+        返回: (success, msg, files_list)
+        """
+        return self.list_drive_items(parent_file_id, drive_id=drive_id, file_type=file_type)
+
+    def ensure_drive_folder(self, parent_file_id, folder_name, drive_id=None):
+        """
+        确保云盘目录存在并返回已有目录的 file_id。
+        同名时复用，不再 auto_rename 出 site(1) 这类副本。
+        返回: (file_id 或 None, err_msg)
+        """
+        folder_name = str(folder_name or "").strip()
+        if not folder_name:
+            return None, "文件夹名为空"
+        if "/" in folder_name or "\\" in folder_name:
+            return None, "文件夹名不能包含斜杠: {}".format(folder_name)
+
+        _access_token, drive_id, err = self._resolve_drive_access(drive_id)
+        if err:
+            return None, err
+
+        ok, msg, items = self.list_drive_items(parent_file_id, drive_id=drive_id, file_type="folder")
+        if not ok:
+            return None, msg
+        for item in items or []:
+            if item.get("name") == folder_name and item.get("type") == "folder" and item.get("file_id"):
+                return item.get("file_id"), ""
+
+        create_body = {
+            "drive_id": drive_id,
+            "parent_file_id": parent_file_id,
+            "name": folder_name,
+            "type": "folder",
+            "check_name_mode": "refuse",
+        }
+        create_resp, post_err = self._post_drive(BASE_URL + "/adrive/v1.0/openFile/create", create_body, timeout=30)
+        if post_err:
+            return None, "创建文件夹异常: {}".format(post_err)
+        if create_resp.status_code == 200:
+            file_id = (create_resp.json() or {}).get("file_id")
+            if file_id:
+                return file_id, ""
+            return None, "创建文件夹成功但未返回 file_id"
+
+        # 并发时可能刚好被别人建好，再查一次；查不到就返回创建错误，避免再改名复制一份
+        ok2, _msg2, items2 = self.list_drive_items(parent_file_id, drive_id=drive_id, file_type="folder")
+        if ok2:
+            for item in items2 or []:
+                if item.get("name") == folder_name and item.get("type") == "folder" and item.get("file_id"):
+                    return item.get("file_id"), ""
+        return None, "创建文件夹失败，HTTP 状态码: {}，响应: {}".format(
+            create_resp.status_code, _resp_err_text(create_resp)
+        )
 
     def delete_file_in_drive(self, file_id, drive_id=None):
         """
@@ -1544,53 +2862,21 @@ except Exception as e:
         """
         if requests is None:
             return False, "服务器未安装 requests 模块"
-        
-        token_info = _load_token()
-        if not token_info:
-            return False, "尚未登录，请先扫码登录"
-        
-        access_token = token_info.get("access_token")
-        if not access_token:
-            return False, "token 信息中缺少 access_token"
-        
-        token_info, drive_err = self._ensure_drive_info(token_info)
-        if drive_err and not drive_err["status"]:
-            return False, drive_err.get("msg")
-        
-        if drive_id is None:
-            drive_id = token_info.get("effective_drive_id") or token_info.get("default_drive_id")
-        
-        if not drive_id:
-            return False, "未获取到 drive_id"
-        
-        try:
-            headers = {
-                "Authorization": "Bearer {}".format(access_token),
-                "Content-Type": "application/json;charset=utf-8"
-            }
-            
-            # 阿里云盘删除文件 API
-            delete_url = BASE_URL + "/adrive/v1.0/openFile/recyclebin/trash"
-            delete_body = {
-                "drive_id": drive_id,
-                "file_id": file_id
-            }
-            
-            delete_resp = requests.post(delete_url, headers=headers, json=delete_body, timeout=30)
-            if delete_resp.status_code != 200:
-                err_msg = ""
-                try:
-                    err_json = delete_resp.json()
-                    err_code = err_json.get("code")
-                    err_message = err_json.get("message")
-                    err_msg = "code={}, message={}".format(err_code, err_message)
-                except:
-                    err_msg = delete_resp.text
-                return False, "删除文件失败，HTTP 状态码: {}，响应: {}".format(delete_resp.status_code, err_msg)
-            
-            return True, "删除文件成功"
-        except Exception as e:
-            return False, "删除文件异常: {}".format(e)
+        _access_token, drive_id, err = self._resolve_drive_access(drive_id)
+        if err:
+            return False, err
+        delete_resp, post_err = self._post_drive(
+            BASE_URL + "/adrive/v1.0/openFile/recyclebin/trash",
+            {"drive_id": drive_id, "file_id": file_id},
+            timeout=30,
+        )
+        if post_err:
+            return False, "删除文件异常: {}".format(post_err)
+        if delete_resp.status_code != 200:
+            return False, "删除文件失败，HTTP 状态码: {}，响应: {}".format(
+                delete_resp.status_code, _resp_err_text(delete_resp)
+            )
+        return True, "删除文件成功"
 
     def cleanup_old_backups(self, parent_file_id, keep_count, file_prefix, drive_id=None):
         """
@@ -1622,7 +2908,7 @@ except Exception as e:
             return 0, "匹配文件数量未超过限制，无需清理"
         
         # 按更新时间排序（已从 API 返回 DESC 排序，但为了保险再排一次）
-        matching_files.sort(key=lambda x: x.get("updated_at", ""), reverse=True)
+        matching_files.sort(key=lambda x: x.get("updated_at") or x.get("created_at") or "", reverse=True)
         
         # 删除超过限制的文件
         files_to_delete = matching_files[keep_count:]
@@ -1641,117 +2927,180 @@ except Exception as e:
         return deleted_count, "已清理 {} 个旧备份文件".format(deleted_count)
 
     # ------------------ 上传文件到阿里云盘 ------------------ #
+    def _part_upload_urls(self, drive_id, file_id, upload_id, part_numbers):
+        """向 getUploadUrl 领取指定分片的预签名地址。返回 (dict, err)。"""
+        found = {}
+        for offset in range(0, len(part_numbers), 100):
+            batch = part_numbers[offset:offset + 100]
+            body = {
+                "drive_id": drive_id,
+                "file_id": file_id,
+                "upload_id": upload_id,
+                "part_info_list": [{"part_number": number} for number in batch],
+            }
+            resp, post_err = self._post_drive(BASE_URL + "/adrive/v1.0/openFile/getUploadUrl", body, timeout=60)
+            if post_err:
+                return None, "获取分片上传地址失败: {}".format(post_err)
+            if resp.status_code != 200:
+                return None, "获取分片上传地址失败，HTTP 状态码: {}，响应: {}".format(
+                    resp.status_code, _resp_err_text(resp)
+                )
+            for part in resp.json().get("part_info_list") or []:
+                try:
+                    number = int(part.get("part_number"))
+                except (TypeError, ValueError):
+                    continue
+                if part.get("upload_url"):
+                    found[number] = part.get("upload_url")
+        return found, None
+
     def upload_file_to_drive(self, local_file_path, parent_file_id=None, file_name=None):
         """
-        上传本地文件到阿里云盘
-        local_file_path: 本地文件路径
-        parent_file_id: 父目录 ID（默认使用授权目录）
-        file_name: 云盘中的文件名（默认使用本地文件名）
+        分片上传本地文件到阿里云盘。默认每片 16MB，单片失败会刷新地址后重试。
         返回: (success, msg, result_data)
         """
         if requests is None:
             return False, "服务器未安装 requests 模块", None
+        if not os.path.isfile(local_file_path):
+            return False, "本地文件不存在: {}".format(local_file_path), None
 
-        # 确保 token 可用，必要时自动刷新
         token_info, token_err = _get_valid_token(auto_refresh=True)
         if token_err:
             return False, token_err.get("msg", "获取 token 失败"), None
-
-        access_token = token_info.get("access_token")
-        if not access_token:
+        if not token_info.get("access_token"):
             return False, "token 信息中缺少 access_token", None
 
         token_info, drive_err = self._ensure_drive_info(token_info)
-        if drive_err and not drive_err["status"]:
+        if drive_err and not drive_err.get("status"):
             return False, drive_err.get("msg"), None
-
-        if not os.path.exists(local_file_path):
-            return False, "本地文件不存在: {}".format(local_file_path), None
 
         if file_name is None:
             file_name = os.path.basename(local_file_path)
-
         if parent_file_id is None:
             parent_file_id = token_info.get("folder_id") or "root"
-
         drive_id = token_info.get("effective_drive_id") or token_info.get("default_drive_id")
         if not drive_id:
             return False, "未获取到 drive_id", None
 
-        def do_upload(access_token, drive_id):
-            """执行单次上传，返回 (success, msg, complete_data_or_None)"""
-            headers = {
-                "Authorization": "Bearer {}".format(access_token),
-                "Content-Type": "application/json;charset=utf-8"
-            }
+        try:
             file_size = os.path.getsize(local_file_path)
-            init_url = BASE_URL + "/adrive/v1.0/openFile/create"
-            body = {
+            part_count, part_size = _plan_upload_parts(file_size)
+            print("准备分片上传: {}，大小 {} 字节，共 {} 片，每片最多 {} 字节".format(
+                _safe_text(file_name), file_size, part_count, part_size
+            ))
+
+            create_body = {
                 "drive_id": drive_id,
                 "parent_file_id": parent_file_id,
                 "name": file_name,
                 "type": "file",
                 "check_name_mode": "auto_rename",
-                "size": file_size
+                "size": file_size,
+                "part_info_list": [{"part_number": number} for number in range(1, part_count + 1)],
             }
-            init_resp = requests.post(init_url, headers=headers, json=body, timeout=30)
+            init_resp, post_err = self._post_drive(BASE_URL + "/adrive/v1.0/openFile/create", create_body, timeout=60)
+            if post_err:
+                return False, "初始化上传失败: {}".format(post_err), None
             if init_resp.status_code != 200:
-                err_msg = ""
-                try:
-                    err_json = init_resp.json()
-                    err_code = err_json.get("code")
-                    err_message = err_json.get("message")
-                    err_msg = "code={}, message={}".format(err_code, err_message)
-                except Exception:
-                    err_msg = init_resp.text
-                return False, "初始化上传失败，HTTP 状态码: {}，响应: {}".format(init_resp.status_code, err_msg), None, (init_resp.status_code, err_msg)
+                return False, "初始化上传失败，HTTP 状态码: {}，响应: {}".format(
+                    init_resp.status_code, _resp_err_text(init_resp)
+                ), None
 
             init_data = init_resp.json()
-            part_info_list = init_data.get("part_info_list") or []
-            upload_url = part_info_list[0].get("upload_url") if part_info_list else None
-            if not upload_url:
-                return False, "初始化返回中未找到 upload_url", None, (None, None)
+            if init_data.get("rapid_upload") is True and init_data.get("file_id") and not init_data.get("upload_id"):
+                print("文件已秒传: {}".format(_safe_text(file_name)))
+                return True, "上传成功", init_data
 
-            with open(local_file_path, 'rb') as f:
-                put_resp = requests.put(upload_url, data=f, timeout=300)
-                if put_resp.status_code not in (200, 201):
-                    return False, "上传文件数据失败，HTTP 状态码: {}".format(put_resp.status_code), None, (None, None)
+            upload_id = init_data.get("upload_id")
+            file_id = init_data.get("file_id")
+            resp_drive_id = init_data.get("drive_id") or drive_id
+            if not upload_id or not file_id:
+                return False, "初始化上传未返回 upload_id 或 file_id", None
 
-            complete_url = BASE_URL + "/adrive/v1.0/openFile/complete"
+            url_map = {}
+            for part in init_data.get("part_info_list") or []:
+                try:
+                    number = int(part.get("part_number"))
+                except (TypeError, ValueError):
+                    continue
+                if part.get("upload_url"):
+                    url_map[number] = part.get("upload_url")
+
+            missing = [number for number in range(1, part_count + 1) if not url_map.get(number)]
+            if missing:
+                found, err = self._part_upload_urls(resp_drive_id, file_id, upload_id, missing)
+                if err:
+                    return False, err, None
+                url_map.update(found or {})
+
+            still_missing = [number for number in range(1, part_count + 1) if not url_map.get(number)]
+            if still_missing:
+                return False, "有 {} 个分片没有拿到上传地址".format(len(still_missing)), None
+
+            with open(local_file_path, "rb") as file_obj:
+                for index in range(part_count):
+                    part_number = index + 1
+                    start = index * part_size
+                    length = min(part_size, file_size - start)
+                    if length < 0:
+                        length = 0
+                    uploaded = False
+                    last_status = None
+                    for _attempt in range(3):
+                        upload_url = url_map.get(part_number)
+                        if not upload_url:
+                            found, err = self._part_upload_urls(resp_drive_id, file_id, upload_id, [part_number])
+                            if err:
+                                return False, err, None
+                            url_map.update(found or {})
+                            upload_url = url_map.get(part_number)
+                        if not upload_url:
+                            last_status = "无上传地址"
+                            continue
+                        file_obj.seek(start)
+                        blob = file_obj.read(length)
+                        if len(blob) != length:
+                            return False, "读取本地分片 {}/{} 不完整".format(part_number, part_count), None
+                        try:
+                            # 预签名地址本身已带签名，不能再加 Authorization 或 Content-Type
+                            put_resp = requests.put(upload_url, data=blob, timeout=(20, 300))
+                        except Exception as e:
+                            last_status = _safe_text(e)
+                            found, err = self._part_upload_urls(resp_drive_id, file_id, upload_id, [part_number])
+                            if err:
+                                return False, err, None
+                            url_map.update(found or {})
+                            continue
+                        last_status = put_resp.status_code
+                        if put_resp.status_code in (200, 201):
+                            uploaded = True
+                            break
+                        found, err = self._part_upload_urls(resp_drive_id, file_id, upload_id, [part_number])
+                        if err:
+                            return False, err, None
+                        url_map.update(found or {})
+                    if not uploaded:
+                        return False, "上传分片 {}/{} 失败，HTTP 状态码: {}".format(
+                            part_number, part_count, last_status
+                        ), None
+                    if part_count <= 20 or part_number == 1 or part_number == part_count or part_number % 10 == 0:
+                        print("已上传分片 {}/{}".format(part_number, part_count))
+
             complete_body = {
-                "drive_id": init_data.get("drive_id"),
-                "file_id": init_data.get("file_id"),
-                "upload_id": init_data.get("upload_id")
+                "drive_id": resp_drive_id,
+                "file_id": file_id,
+                "upload_id": upload_id,
             }
-            complete_resp = requests.post(complete_url, headers=headers, json=complete_body, timeout=30)
+            complete_resp, post_err = self._post_drive(
+                BASE_URL + "/adrive/v1.0/openFile/complete", complete_body, timeout=60
+            )
+            if post_err:
+                return False, "完成上传失败: {}".format(post_err), None
             if complete_resp.status_code != 200:
-                return False, "完成上传失败，HTTP 状态码: {}".format(complete_resp.status_code), None, (None, None)
-            complete_data = complete_resp.json()
-            return True, "上传成功", complete_data, (None, None)
-
-        try:
-            success, msg, complete_data, (status_code, err_msg) = do_upload(access_token, drive_id)
-            if success:
-                return True, msg, complete_data
-            # 若为 401 且为 Token 过期，尝试强制刷新后重试一次
-            if status_code == 401 and err_msg and "AccessTokenExpired" in str(err_msg):
-                token_info2, token_err2 = _get_valid_token(auto_refresh=True, force_refresh=True)
-                if token_err2 or not token_info2 or not token_info2.get("access_token"):
-                    return False, "Token 已过期，刷新失败，请重新扫码登录: {}".format(
-                        token_err2.get("msg", "未知错误") if token_err2 else "无有效 token"
-                    ), None
-                token_info2, drive_err2 = self._ensure_drive_info(token_info2)
-                if drive_err2 or not token_info2:
-                    return False, msg, None
-                access_token2 = token_info2.get("access_token")
-                drive_id2 = token_info2.get("effective_drive_id") or token_info2.get("default_drive_id")
-                if not access_token2 or not drive_id2:
-                    return False, msg, None
-                success2, msg2, complete_data2, _ = do_upload(access_token2, drive_id2)
-                if success2:
-                    return True, msg2, complete_data2
-                return False, msg2, None
-            return False, msg, None
+                return False, "完成上传失败，HTTP 状态码: {}，响应: {}".format(
+                    complete_resp.status_code, _resp_err_text(complete_resp)
+                ), None
+            return True, "上传成功", complete_resp.json()
         except Exception as e:
             return False, "上传过程异常: {}".format(e), None
 
@@ -1796,7 +3145,7 @@ except Exception as e:
                 else:
                     # 最后的降级方案：直接执行 SQL
                     import sqlite3
-                    db_file = os.path.join(plugin_path, 'aliyundrive_backup.db')
+                    db_file = _db_file()
                     if os.path.exists(db_file):
                         conn = sqlite3.connect(db_file)
                         conn.row_factory = sqlite3.Row
@@ -1809,7 +3158,7 @@ except Exception as e:
                 # 如果所有方法都失败，尝试直接执行 SQL
                 try:
                     import sqlite3
-                    db_file = os.path.join(plugin_path, 'aliyundrive_backup.db')
+                    db_file = _db_file()
                     if os.path.exists(db_file):
                         conn = sqlite3.connect(db_file)
                         conn.row_factory = sqlite3.Row
@@ -1886,15 +3235,14 @@ except Exception as e:
         """
         # 尝试获取有效 token（自动刷新）
         token_info, token_err = _get_valid_token(auto_refresh=True)
-        logined = bool(token_info and token_info.get("access_token"))
-        
-        # 如果刷新失败，但之前有 token，说明 refresh_token 可能也过期了
         refresh_failed = False
-        if token_err and not logined:
-            # 检查是否是因为刷新失败
-            old_token = _load_token()
-            if old_token and old_token.get("refresh_token"):
-                refresh_failed = True
+        if not (token_info and token_info.get("access_token")):
+            # 刷新失败时本地 token 还在，就继续算已登录，避免更新后被要求重新扫码
+            cached = _load_token()
+            if cached and cached.get("access_token"):
+                token_info = cached
+                refresh_failed = bool(token_err)
+        logined = bool(token_info and token_info.get("access_token"))
         
         # 读取版本信息
         version = "1.0"  # 默认版本
@@ -1909,8 +3257,8 @@ except Exception as e:
             pass
         
         msg = "aliyundrive_backup 插件正常"
-        if refresh_failed:
-            msg = "登录状态已过期，请重新扫码登录"
+        if not logined:
+            msg = "尚未登录，请先扫码登录"
         
         return _public_return(True, msg, {
             "logined": logined,
@@ -1960,6 +3308,36 @@ except Exception as e:
             return _public_return(True, "获取开发人员信息成功", data)
         except Exception as e:
             return _public_return(False, "请求开发人员信息接口异常: {}".format(e))
+
+    def update_plugin(self, get):
+        """下载线上安装包并覆盖插件文件。token、服务器标识和备份配置数据库不覆盖。"""
+        if requests is None:
+            return _public_return(False, "服务器未安装 requests 模块，请先安装后重试。")
+        try:
+            resp = requests.get(PROXY_URL + "/version/", timeout=15, verify=True)
+            if resp.status_code != 200:
+                return _public_return(False, "获取版本信息失败，HTTP 状态码: {}".format(resp.status_code))
+            result = resp.json()
+            if not result.get("status"):
+                return _public_return(False, "获取版本信息失败: {}".format(result.get("msg", "未知错误")))
+            data = result.get("data") or {}
+            latest = str(data.get("version") or "").strip()
+            current = _read_local_version()
+            force = str(getattr(get, "force", "") or "") == "1"
+            if not latest:
+                return _public_return(False, "线上没有版本号")
+            if not force and not _version_newer(latest, current):
+                return _public_return(True, "已是最新版本", {"version": current, "updated": False})
+            url = str(data.get("download_url") or "").strip()
+            written = _download_and_apply_update(url, plugin_path)
+            new_version = _read_local_version()
+            return _public_return(True, "已更新到 {}，请刷新页面".format(new_version), {
+                "version": new_version,
+                "updated": True,
+                "files": written,
+            })
+        except Exception as e:
+            return _public_return(False, "更新失败: {}".format(e))
 
     def get_version(self, get):
         """

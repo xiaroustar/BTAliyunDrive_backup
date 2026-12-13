@@ -29,6 +29,8 @@
       <p data-pane="aliyun-pane-backup">测试功能</p>
       <p data-pane="aliyun-pane-web">站点备份</p>
       <p data-pane="aliyun-pane-db">数据库备份</p>
+      <p data-pane="aliyun-pane-docker">Docker 备份</p>
+      <p data-pane="aliyun-pane-path">目录备份</p>
       <p data-pane="aliyun-pane-cron">自动化服务</p>
       <p data-pane="aliyun-pane-log">上传记录</p>
       <p data-pane="aliyun-pane-config">偏好设置</p>
@@ -40,7 +42,7 @@
         <div class="aliyun-wrap">
           <div class="aliyun-title">阿里云盘备份（明心安备）</div>
           <div style="margin-bottom:10px;color:#888;">
-            自动化备份网站及数据库至阿里云盘，（<a href="https://github.com/xiaroustar/BTAliyunDrive_backup" target="_blank">前往仓库</a>）<br>
+            自动化备份网站、数据库、目录和 Docker 至阿里云盘，（<a href="https://github.com/xiaroustar/BTAliyunDrive_backup" target="_blank">前往仓库</a>）<br>
           </div>
 
           <!-- 登录账号 -->
@@ -136,15 +138,16 @@
             <div class="aliyun-section">
               <h3>站点备份</h3>
               <div class="aliyun-row">
-                同步状态置为【开启】后，在后续的手动/自动备份任务中，将自动把对应站点目录压缩并上传到阿里云盘。
+                同步状态置为【开启】后，自动备份会压缩并上传该站点。点「立即备份」则马上打一份，不用等计划任务。
               </div>
               <div class="aliyun-row" style="margin-top:10px;">
                 <table class="table table-hover waf_table fixed-table" style="width:100%; font-size:12px;">
                   <thead>
                     <tr>
-                      <th style="width:30%;">站点</th>
-                      <th style="width:50%;">目录</th>
-                      <th style="width:20%;">同步状态</th>
+                      <th style="width:24%;">站点</th>
+                      <th style="width:40%;">目录</th>
+                      <th style="width:16%;">同步状态</th>
+                      <th style="width:20%;">操作</th>
                     </tr>
                   </thead>
                   <tbody id="aliyun-web-body">
@@ -164,9 +167,8 @@
               <div class="aliyun-row" style="margin-top:15px; padding:10px; background:#fff3cd; border-radius:3px;">
                 <strong style="color:#856404;">配置说明：</strong>
                 <div style="margin-top:5px; color:#856404; font-size:12px;">
-                  1. 请先配置 MySQL 端口和 root 密码，然后点击【同步】按钮保存配置<br>
-                  2. 配置完成后，勾选需要备份的数据库<br>
-                  3. 数据库备份需要 MySQL root 权限，请确保密码正确
+                  1. MySQL / MariaDB 使用下面的 root 密码。PostgreSQL、MongoDB、Redis 使用面板里该库自己的账号<br>
+                  2. 勾选需要备份的库。不认识的类型会在任务里报出来，不会拿去跑 mysqldump
                 </div>
               </div>
               <div class="aliyun-row" style="margin-top:15px;">
@@ -184,15 +186,93 @@
                 <table class="table table-hover waf_table fixed-table" style="width:100%; font-size:12px;">
                   <thead>
                     <tr>
-                      <th style="width:30%;">数据库</th>
-                      <th style="width:50%;">备注</th>
+                      <th style="width:28%;">数据库</th>
+                      <th style="width:16%;">类型</th>
+                      <th style="width:36%;">备注</th>
                       <th style="width:20%;">同步状态</th>
                     </tr>
                   </thead>
                   <tbody id="aliyun-db-body">
-                    <tr><td colspan="3">正在加载数据库列表...</td></tr>
+                    <tr><td colspan="4">正在加载数据库列表...</td></tr>
                   </tbody>
                 </table>
+              </div>
+            </div>
+          </div>
+
+          <!-- Docker 备份 -->
+          <div id="aliyun-pane-docker" class="aliyun-pane">
+            <div class="aliyun-section">
+              <h3>Docker 备份</h3>
+              <div class="aliyun-row">
+                勾选容器、Compose 编排或存储卷。容器和编排会带上数据卷；存储卷只打包挂载点，对应面板里的存储卷备份。不包含镜像层。
+              </div>
+              <div class="aliyun-row" style="margin-top:10px; color:#666; font-size:12px;">
+                已勾选的编排项目会覆盖它下面的容器，那些容器不会再单独打一份。挂到系统目录（如 /、/etc、/www/server）上的路径会被跳过。
+              </div>
+              <div class="aliyun-row" style="margin-top:10px;">
+                <span class="aliyun-btn" id="aliyun-btn-refresh-docker">刷新列表</span>
+              </div>
+              <div id="aliyun-docker-hint" class="aliyun-row" style="margin-top:10px; color:#856404;"></div>
+              <div class="aliyun-row" style="margin-top:15px;">
+                <table class="table table-hover waf_table fixed-table" style="width:100%; font-size:12px;">
+                  <thead>
+                    <tr>
+                      <th style="width:22%;">名称</th>
+                      <th style="width:14%;">类型</th>
+                      <th style="width:44%;">说明</th>
+                      <th style="width:20%;">同步状态</th>
+                    </tr>
+                  </thead>
+                  <tbody id="aliyun-docker-body">
+                    <tr><td colspan="4">打开本页后加载。</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <!-- 目录备份 -->
+          <div id="aliyun-pane-path" class="aliyun-pane">
+            <div class="aliyun-section">
+              <h3>目录备份</h3>
+              <div class="aliyun-row">
+                选择服务器上的目录并添加。自动备份时会把它打包上传，也可以点「立即备份」马上打一份。云盘里的文件夹名是「服务器IP_目录名」。
+              </div>
+              <div class="aliyun-row" style="margin-top:10px; color:#666; font-size:12px;">
+                根目录和系统目录不能备份。保留份数与站点备份相同。
+              </div>
+              <div class="aliyun-row" style="margin-top:10px;">
+                <input type="text" id="aliyun-path-input" class="bt-input-text" style="width:420px; max-width:70%;" placeholder="/www/wwwroot/example">
+                <span class="aliyun-btn" id="aliyun-btn-pick-path" style="margin-left:8px;">选择目录</span>
+                <span class="aliyun-btn" id="aliyun-btn-add-path" style="margin-left:8px;">添加备份</span>
+              </div>
+              <div class="aliyun-row" style="margin-top:15px;">
+                <table class="table table-hover waf_table fixed-table" style="width:100%; font-size:12px;">
+                  <thead>
+                    <tr>
+                      <th style="width:42%;">服务器目录</th>
+                      <th style="width:38%;">云盘目录</th>
+                      <th style="width:20%;">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="aliyun-path-body">
+                    <tr><td colspan="3">打开本页后加载。</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+          <div id="aliyun-path-mask" style="display:none; position:fixed; left:0; top:0; right:0; bottom:0; background:rgba(0,0,0,.35); z-index:9999;">
+            <div style="width:520px; max-width:92%; margin:80px auto; background:#fff; border-radius:4px; padding:16px;">
+              <div style="font-weight:600; margin-bottom:8px;">选择目录</div>
+              <div id="aliyun-path-current" style="color:#666; font-size:12px; word-break:break-all; margin-bottom:8px;">/</div>
+              <div id="aliyun-path-cloud" style="color:#333; font-size:12px; margin-bottom:8px;"></div>
+              <div id="aliyun-path-list" style="max-height:280px; overflow:auto; border:1px solid #eee;"></div>
+              <div style="margin-top:12px; text-align:right;">
+                <span class="aliyun-btn gray" id="aliyun-btn-path-up">上一级</span>
+                <span class="aliyun-btn" id="aliyun-btn-path-use" style="margin-left:8px;">使用当前目录</span>
+                <span class="aliyun-btn gray" id="aliyun-btn-path-close" style="margin-left:8px;">关闭</span>
               </div>
             </div>
           </div>
@@ -213,11 +293,13 @@
               <div class="aliyun-row" style="margin-top:10px; color:#666; font-size:12px;">
                 <span class="aliyun-label"></span>
                 添加的计划任务名为：<span id="aliyun-cron-title">[阿里云盘免费备份插件]守护任务(勿删)</span>，
+                执行时间 <span id="aliyun-cron-clock">按本机标识错开在凌晨 2 点</span>，
                 <a href="/crontab" target="_blank" class="btlink">查看任务</a>
               </div>
               <div class="aliyun-row" style="margin-top:10px; color:#666; font-size:12px;">
                 <span class="aliyun-label"></span>
-                默认创建的自动计划任务执行时间为每天凌晨 02:30 执行
+                本插件自己的任务会备份已勾选的网站、数据库、目录和 Docker。<br>
+                面板「计划任务」里把备份目标选成「阿里云盘」后，网站、数据库、目录以及走这条通道的 Docker 备份也会上传到云盘 panel 目录。<br>
               </div>
               <hr style="margin:15px 0;">
 <!--              <div class="aliyun-row" style="margin-top:10px;">-->
@@ -276,6 +358,11 @@
                   <input type="number" id="aliyun-config-db-keep" class="bt-input-text" value="10" min="0" max="999" style="width:100px; margin-right:20px;">
                   <span style="color:#666; font-size:12px;">保留最新的备份文件数量，超过此数量将自动删除旧文件（0=不限制）</span>
                 </div>
+                <div class="aliyun-row" style="margin-top:10px;">
+                  <span class="aliyun-label">Docker：</span>
+                  <input type="number" id="aliyun-config-docker-keep" class="bt-input-text" value="10" min="0" max="999" style="width:100px; margin-right:20px;">
+                  <span style="color:#666; font-size:12px;">每个容器或编排项目保留的备份份数（0=不限制）</span>
+                </div>
               </div>
 
               <hr style="margin:20px 0;">
@@ -305,7 +392,51 @@
 
               <hr style="margin:20px 0;">
 
-              <!-- 保存按钮 -->
+              <!-- Webhook 通知 -->
+              <div class="aliyun-row" style="margin-top:15px;">
+                <h4 style="margin-bottom:10px; color:#333;">Webhook 通知</h4>
+                <div class="aliyun-row">
+                  <label style="color:#333;">
+                    <input type="checkbox" id="aliyun-config-webhook-enabled" style="margin-right:6px;">启用通知
+                  </label>
+                  <span style="color:#666; font-size:12px; margin-left:12px;">关闭时不会向外发送，地址仍会保存</span>
+                </div>
+                <div class="aliyun-row" style="margin-top:10px;">
+                  <span class="aliyun-label">类型：</span>
+                  <select id="aliyun-config-webhook-type" class="bt-input-text" style="width:220px;">
+                    <option value="wecom">企业微信机器人</option>
+                    <option value="generic">通用 Webhook</option>
+                  </select>
+                </div>
+                <div class="aliyun-row" style="margin-top:10px;">
+                  <span class="aliyun-label">地址：</span>
+                  <input type="text" id="aliyun-config-webhook-url" class="bt-input-text" style="width:100%; max-width:560px;" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=">
+                  <div id="aliyun-webhook-hint" style="color:#666; font-size:12px; margin-top:5px;">
+                    企业微信：在群机器人里复制 Webhook 地址，消息为 text。失败和异常会立刻发送。
+                  </div>
+                </div>
+                <div class="aliyun-row" style="margin-top:10px;">
+                  <label style="margin-right:16px;"><input type="checkbox" id="aliyun-config-webhook-on-success" checked style="margin-right:4px;">备份成功</label>
+                  <label style="margin-right:16px;"><input type="checkbox" id="aliyun-config-webhook-on-failure" checked style="margin-right:4px;">备份失败</label>
+                  <label style="margin-right:16px;"><input type="checkbox" id="aliyun-config-webhook-on-exception" checked style="margin-right:4px;">异常</label>
+                  <label><input type="checkbox" id="aliyun-config-webhook-on-summary" checked style="margin-right:4px;">任务汇总</label>
+                  <div style="color:#666; font-size:12px; margin-top:5px;">
+                    成功会在任务结束时合并成一条，避免把企业微信机器人打到频率上限。失败和异常在发生时立即发送。汇总里带成功、失败和耗时。
+                  </div>
+                </div>
+                <div class="aliyun-row" id="aliyun-webhook-mention-row" style="margin-top:10px;">
+                  <label>
+                    <input type="checkbox" id="aliyun-config-webhook-mention" style="margin-right:6px;">失败、异常和警告 @所有人
+                  </label>
+                  <span style="color:#666; font-size:12px; margin-left:8px;">仅企业微信 text 消息支持，汇总和成功通知不会 @所有人</span>
+                </div>
+                <div class="aliyun-row" style="margin-top:12px;">
+                  <span class="aliyun-btn" id="aliyun-btn-test-webhook">发送测试通知</span>
+                  <span style="color:#666; font-size:12px; margin-left:8px;">使用当前填写的地址，不必先保存</span>
+                </div>
+              </div>
+
+              <hr style="margin:20px 0;">
               <div class="aliyun-row" style="margin-top:20px; text-align:center;">
                 <span class="aliyun-btn" id="aliyun-btn-save-config">保存配置</span>
                 <span class="aliyun-btn gray" id="aliyun-btn-reset-config" style="margin-left:10px;">恢复默认</span>
@@ -318,7 +449,8 @@
             <div class="aliyun-section">
               <h3>使用说明</h3>
               <div class="aliyun-row">
-                支持增量备份 保留最新备份文件数量<br>
+                全量打包备份，大文件按分片上传，可保留最近若干份<br>
+                支持企业微信机器人和通用 Webhook，通知备份成功、失败、异常和任务汇总<br>
                 支持过滤文件名备份逻辑<br>
                 支持过滤目录名备份逻辑<br>
                 备份支持按照网站/数据库名称创建目录进行指定备份 便于管理<br>
@@ -340,7 +472,8 @@
                   <pre id="aliyun-version-changelog-content" style="margin-top:5px; white-space:pre-wrap; font-size:12px;"></pre>
                 </div>
                 <div id="aliyun-version-download" style="margin-top:10px; display:none;">
-                  <a id="aliyun-version-download-link" href="#" target="_blank" class="aliyun-btn">下载新版本</a>
+                  <span class="aliyun-btn" id="aliyun-btn-update-now">立即更新</span>
+                  <a id="aliyun-version-download-link" href="#" target="_blank" class="aliyun-btn" style="margin-left:8px;">下载安装包</a>
                 </div>
               </div>
             </div>
@@ -528,6 +661,12 @@
       }
       if (pane === 'aliyun-pane-db' && !databasesLoaded) {
         loadDatabases();
+      }
+      if (pane === 'aliyun-pane-docker') {
+        loadDocker();
+      }
+      if (pane === 'aliyun-pane-path') {
+        loadPaths();
       }
       if (pane === 'aliyun-pane-config') {
         // 每次切换到偏好设置页面时都重新加载配置
@@ -741,24 +880,25 @@
 
   // 站点备份：加载站点列表
   function loadSites() {
-    $('#aliyun-web-body').html('<tr><td colspan="3">正在加载站点列表...</td></tr>');
+    $('#aliyun-web-body').html('<tr><td colspan="4">正在加载站点列表...</td></tr>');
     api('web', {}, function (res) {
       if (!res.status) {
-        $('#aliyun-web-body').html('<tr><td colspan="3">加载站点列表失败：' + (res.msg || '未知错误') + '</td></tr>');
+        $('#aliyun-web-body').html('<tr><td colspan="4">加载站点列表失败：' + (res.msg || '未知错误') + '</td></tr>');
         return;
       }
       var sites = (res.data && res.data.sites) || [];
       if (!sites.length) {
-        $('#aliyun-web-body').html('<tr><td colspan="3">当前没有可用站点。</td></tr>');
+        $('#aliyun-web-body').html('<tr><td colspan="4">当前没有可用站点。</td></tr>');
         return;
       }
       var html = '';
       sites.forEach(function (s) {
         var checked = s.backup_status === 1 ? 'checked' : '';
         html += '<tr>' +
-          '<td>' + $('<div>').text(s.name || '').html() + '</td>' +
+          '<td>' + $('<div>').text((s.project_type ? ('[' + s.project_type + '] ') : '') + (s.name || '')).html() + '</td>' +
           '<td style="max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">' + $('<div>').text(s.path || '').html() + '</td>' +
           '<td><input type="checkbox" class="aliyun-web-switch" data-sites-id="' + s.id + '" ' + checked + '></td>' +
+          '<td><span class="aliyun-btn aliyun-backup-now" data-kind="site" data-sites-id="' + s.id + '">立即备份</span></td>' +
           '</tr>';
       });
       $('#aliyun-web-body').html(html);
@@ -794,12 +934,184 @@
     });
   });
 
+  function loadDocker() {
+    $('#aliyun-docker-body').html('<tr><td colspan="4">正在加载 Docker...</td></tr>');
+    api('docker_bak', {}, function (res) {
+      if (!res.status) {
+        $('#aliyun-docker-body').html('<tr><td colspan="4">' + $('<div>').text(res.msg || '加载失败').html() + '</td></tr>');
+        return;
+      }
+      var data = res.data || {};
+      var targets = data.targets || [];
+      $('#aliyun-docker-hint').text(data.hint || '');
+      if (!targets.length) {
+        $('#aliyun-docker-body').html('<tr><td colspan="4">当前没有容器或 Compose 项目。</td></tr>');
+        return;
+      }
+      var html = '';
+      targets.forEach(function (item) {
+        var checked = item.backup_status === 1 ? 'checked' : '';
+        var kindText = item.kind === 'compose' ? '编排' : (item.kind === 'volume' ? '存储卷' : '容器');
+        html += '<tr>' +
+          '<td>' + $('<div>').text(item.name || '').html() + '</td>' +
+          '<td>' + kindText + '</td>' +
+          '<td style="max-width:260px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="' + $('<div>').text((item.detail || '') + ' ' + (item.path || '')).html() + '">' +
+            $('<div>').text(item.detail || item.path || '').html() + '</td>' +
+          '<td><input type="checkbox" class="aliyun-docker-switch" data-target-id="' + $('<div>').text(item.target_id || '').html() +
+            '" data-name="' + $('<div>').text(item.name || '').html() +
+            '" data-kind="' + $('<div>').text(item.kind || '').html() +
+            '" data-path="' + $('<div>').text(item.path || '').html() + '" ' + checked + '></td>' +
+          '</tr>';
+      });
+      $('#aliyun-docker-body').html(html);
+    });
+  }
+
+  $('#aliyun-btn-refresh-docker').on('click', loadDocker);
+
+  var pathBrowse = '/';
+  var pathParent = '/';
+
+  function loadPaths() {
+    $('#aliyun-path-body').html('<tr><td colspan="3">正在加载...</td></tr>');
+    api('path_bak', {}, function (res) {
+      if (!res.status) {
+        $('#aliyun-path-body').html('<tr><td colspan="3">' + $('<div>').text(res.msg || '加载失败').html() + '</td></tr>');
+        return;
+      }
+      var rows = (res.data && res.data.paths) || [];
+      if (!rows.length) {
+        $('#aliyun-path-body').html('<tr><td colspan="3">还没有目录备份。选择目录后点添加备份。</td></tr>');
+        return;
+      }
+      var html = '';
+      rows.forEach(function (item) {
+        html += '<tr>' +
+          '<td style="word-break:break-all;">' + $('<div>').text(item.path || '').html() + '</td>' +
+          '<td style="word-break:break-all;">' + $('<div>').text(item.cloud_name || '').html() + '</td>' +
+          '<td><span class="aliyun-btn aliyun-backup-now" data-kind="path" data-path="' + $('<div>').text(item.path || '').html() + '">立即备份</span>' +
+            '<span class="aliyun-btn gray aliyun-path-remove" data-path="' + $('<div>').text(item.path || '').html() + '" style="margin-left:6px;">移除</span></td>' +
+          '</tr>';
+      });
+      $('#aliyun-path-body').html(html);
+    });
+  }
+
+  function renderPathBrowser(data) {
+    data = data || {};
+    pathBrowse = data.path || '/';
+    pathParent = data.parent || '/';
+    $('#aliyun-path-current').text(pathBrowse);
+    $('#aliyun-path-cloud').text(data.cloud_name ? ('云盘目录：' + data.cloud_name) : '');
+    var dirs = data.dirs || [];
+    if (!dirs.length) {
+      $('#aliyun-path-list').html('<div style="padding:12px; color:#999;">这个目录下没有子目录。</div>');
+      return;
+    }
+    var html = '';
+    dirs.forEach(function (item) {
+      html += '<div class="aliyun-path-enter" data-path="' + $('<div>').text(item.path || '').html() + '" style="padding:8px 12px; cursor:pointer; border-bottom:1px solid #f2f2f2;">' +
+        $('<div>').text(item.name || '').html() + '</div>';
+    });
+    $('#aliyun-path-list').html(html);
+  }
+
+  function loadPathBrowser(path) {
+    $('#aliyun-path-list').html('<div style="padding:12px; color:#999;">正在读取...</div>');
+    api('list_local_dir', { path: path || '/' }, function (res) {
+      if (!res.status) {
+        $('#aliyun-path-list').html('<div style="padding:12px; color:#c00;">' + $('<div>').text(res.msg || '读取失败').html() + '</div>');
+        return;
+      }
+      renderPathBrowser(res.data || {});
+    });
+  }
+
+  $('#aliyun-btn-pick-path').on('click', function () {
+    $('#aliyun-path-mask').show();
+    loadPathBrowser($('#aliyun-path-input').val() || '/www');
+  });
+  $('#aliyun-btn-path-close').on('click', function () { $('#aliyun-path-mask').hide(); });
+  $('#aliyun-btn-path-up').on('click', function () { loadPathBrowser(pathParent || '/'); });
+  $('#aliyun-btn-path-use').on('click', function () {
+    $('#aliyun-path-input').val(pathBrowse);
+    $('#aliyun-path-mask').hide();
+  });
+  $(document).off('click', '.aliyun-path-enter').on('click', '.aliyun-path-enter', function () {
+    loadPathBrowser($(this).attr('data-path'));
+  });
+  $('#aliyun-btn-add-path').on('click', function () {
+    var path = $('#aliyun-path-input').val() || '';
+    api('add_path', { path: path }, function (res) {
+      if (!res.status) {
+        layer && layer.msg ? layer.msg(res.msg || '添加失败', { icon: 2 }) : alert(res.msg || '添加失败');
+        return;
+      }
+      if (layer && layer.msg) layer.msg(res.msg || '已添加', { icon: 1, time: 1200 });
+      loadPaths();
+    });
+  });
+  $(document).off('click', '.aliyun-backup-now').on('click', '.aliyun-backup-now', function () {
+    var $btn = $(this);
+    if ($btn.data('processing')) return;
+    var kind = $btn.attr('data-kind');
+    var payload = { kind: kind };
+    var label = kind === 'path' ? ($btn.attr('data-path') || '该目录') : '该站点';
+    if (!confirm('马上备份' + label + '？完成后会发通知。')) return;
+    if (kind === 'site') payload.sites_id = $btn.attr('data-sites-id');
+    if (kind === 'path') payload.path = $btn.attr('data-path');
+    $btn.data('processing', true).text('备份中');
+    api('backup_now', payload, function (res) {
+      $btn.data('processing', false).text('立即备份');
+      if (!res.status) {
+        layer && layer.msg ? layer.msg(res.msg || '启动失败', { icon: 2 }) : alert(res.msg || '启动失败');
+        return;
+      }
+      layer && layer.msg ? layer.msg(res.msg || '已开始备份', { icon: 1, time: 1500 }) : alert(res.msg || '已开始备份');
+    });
+  });
+
+  $(document).off('click', '.aliyun-path-remove').on('click', '.aliyun-path-remove', function () {
+    var path = $(this).attr('data-path') || '';
+    api('del_path', { path: path }, function (res) {
+      if (!res.status) {
+        layer && layer.msg ? layer.msg(res.msg || '移除失败', { icon: 2 }) : alert(res.msg || '移除失败');
+        return;
+      }
+      loadPaths();
+    });
+  });
+
+  $(document).off('change', '.aliyun-docker-switch').on('change', '.aliyun-docker-switch', function () {
+    var $checkbox = $(this);
+    if ($checkbox.data('processing')) {
+      return;
+    }
+    $checkbox.data('processing', true);
+    var status = $checkbox.is(':checked') ? 1 : 0;
+    api('sw_docker', {
+      target_id: $checkbox.attr('data-target-id'),
+      name: $checkbox.attr('data-name'),
+      kind: $checkbox.attr('data-kind'),
+      path: $checkbox.attr('data-path'),
+      status: status
+    }, function (res) {
+      $checkbox.data('processing', false);
+      if (!res.status) {
+        layer && layer.msg ? layer.msg(res.msg || '操作失败', { icon: 2 }) : alert(res.msg || '操作失败');
+        $checkbox.prop('checked', !status);
+      } else if (layer && layer.msg) {
+        layer.msg(res.msg || '操作成功', { icon: 1, time: 1000 });
+      }
+    });
+  });
+
   // 加载数据库列表
   function loadDatabases() {
-    $('#aliyun-db-body').html('<tr><td colspan="3">正在加载数据库列表...</td></tr>');
+    $('#aliyun-db-body').html('<tr><td colspan="4">正在加载数据库列表...</td></tr>');
     api('db_bak', {}, function (res) {
       if (!res.status) {
-        $('#aliyun-db-body').html('<tr><td colspan="3">加载数据库列表失败：' + (res.msg || '未知错误') + '</td></tr>');
+        $('#aliyun-db-body').html('<tr><td colspan="4">加载数据库列表失败：' + (res.msg || '未知错误') + '</td></tr>');
         return;
       }
       var data = res.data || {};
@@ -812,7 +1124,7 @@
       $('#aliyun-db-password').val(mysql_root);
       
       if (!databases.length) {
-        $('#aliyun-db-body').html('<tr><td colspan="3">当前没有可用数据库。</td></tr>');
+        $('#aliyun-db-body').html('<tr><td colspan="4">当前没有可用数据库。</td></tr>');
         databasesLoaded = true;
         return;
       }
@@ -821,6 +1133,7 @@
         var checked = db.backup_status === 1 ? 'checked' : '';
         html += '<tr>' +
           '<td>' + $('<div>').text(db.name || '').html() + '</td>' +
+          '<td>' + $('<div>').text(db.type || 'MySQL').html() + '</td>' +
           '<td>' + $('<div>').text(db.ps || '').html() + '</td>' +
           '<td><input type="checkbox" class="aliyun-db-switch" data-databases-id="' + db.id + '" ' + checked + '></td>' +
           '</tr>';
@@ -890,16 +1203,21 @@
       }
       var data = res.data || {};
       var isCron = data.is_cron || 0;
-      $('#aliyun-cron-status').text(isCron ? '已启动' : '未启动');
+      var clock = data.schedule || '';
+      $('#aliyun-cron-status').text(isCron ? ('已启动' + (clock ? '，每天 ' + clock : '')) : '未启动');
       if (data.cron_title) {
         $('#aliyun-cron-title').text(data.cron_title);
+      }
+      if (clock) {
+        $('#aliyun-cron-clock').text('每天 ' + clock + '（按本机标识错开，避免多台同时上传）');
       }
     });
   }
 
   // 启动自动备份服务
   $('#aliyun-btn-add-cron').on('click', function () {
-    if (!confirm('确定要启动自动备份服务吗？将在每天凌晨 02:30 自动执行备份任务。')) {
+    var clockText = $('#aliyun-cron-clock').text() || '凌晨 2 点里按本机标识错开的时间';
+    if (!confirm('确定要启动自动备份服务吗？将在' + clockText + '自动执行备份任务。')) {
       return;
     }
     api('add_sync_task', {}, function (res) {
@@ -997,6 +1315,52 @@
     setTimeout(loadLogs, 100);
   });
 
+  function flagOn(value, fallback) {
+    if (value === undefined || value === null || value === '') {
+      return !!fallback;
+    }
+    return String(value) === '1' || value === true || value === 1 || value === 'true';
+  }
+
+  function collectWebhookConfig() {
+    return {
+      webhook_enabled: $('#aliyun-config-webhook-enabled').prop('checked') ? '1' : '0',
+      webhook_type: $('#aliyun-config-webhook-type').val() || 'wecom',
+      webhook_url: $('#aliyun-config-webhook-url').val() || '',
+      webhook_on_success: $('#aliyun-config-webhook-on-success').prop('checked') ? '1' : '0',
+      webhook_on_failure: $('#aliyun-config-webhook-on-failure').prop('checked') ? '1' : '0',
+      webhook_on_exception: $('#aliyun-config-webhook-on-exception').prop('checked') ? '1' : '0',
+      webhook_on_summary: $('#aliyun-config-webhook-on-summary').prop('checked') ? '1' : '0',
+      webhook_mention_all: $('#aliyun-config-webhook-mention').prop('checked') ? '1' : '0'
+    };
+  }
+
+  function applyWebhookConfig(data) {
+    data = data || {};
+    $('#aliyun-config-webhook-enabled').prop('checked', flagOn(data.webhook_enabled, false));
+    $('#aliyun-config-webhook-type').val(data.webhook_type === 'generic' ? 'generic' : 'wecom');
+    $('#aliyun-config-webhook-url').val(data.webhook_url !== undefined && data.webhook_url !== null ? String(data.webhook_url) : '');
+    $('#aliyun-config-webhook-on-success').prop('checked', flagOn(data.webhook_on_success, true));
+    $('#aliyun-config-webhook-on-failure').prop('checked', flagOn(data.webhook_on_failure, true));
+    $('#aliyun-config-webhook-on-exception').prop('checked', flagOn(data.webhook_on_exception, true));
+    $('#aliyun-config-webhook-on-summary').prop('checked', flagOn(data.webhook_on_summary, true));
+    $('#aliyun-config-webhook-mention').prop('checked', flagOn(data.webhook_mention_all, false));
+    syncWebhookHint();
+  }
+
+  function syncWebhookHint() {
+    var type = $('#aliyun-config-webhook-type').val();
+    if (type === 'generic') {
+      $('#aliyun-webhook-mention-row').hide();
+      $('#aliyun-config-webhook-url').attr('placeholder', 'https://example.com/hooks/backup');
+      $('#aliyun-webhook-hint').text('通用 Webhook：向该地址 POST JSON。HTTP 2xx 视为成功。证书不受信任时会再试一次不校验。');
+    } else {
+      $('#aliyun-webhook-mention-row').show();
+      $('#aliyun-config-webhook-url').attr('placeholder', 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=');
+      $('#aliyun-webhook-hint').text('企业微信：在群机器人里复制 Webhook 地址。失败和异常会立刻发送，成功在任务结束时合并发送。');
+    }
+  }
+
   // 加载偏好设置
   function loadConfig() {
     api('my_config', {}, function (res) {
@@ -1021,10 +1385,16 @@
         db_keep = '10';
       }
       $('#aliyun-config-db-keep').val(String(db_keep));
+      var docker_keep = data.docker_keep;
+      if (docker_keep === undefined || docker_keep === null || docker_keep === '') {
+        docker_keep = '10';
+      }
+      $('#aliyun-config-docker-keep').val(String(docker_keep));
       
       // 处理文本字段：空值显示为空字符串
       $('#aliyun-config-ext-map').val(data.ext_map !== undefined && data.ext_map !== null ? String(data.ext_map) : '');
       $('#aliyun-config-exclude-dirs').val(data.exclude_dirs !== undefined && data.exclude_dirs !== null ? String(data.exclude_dirs) : '');
+      applyWebhookConfig(data);
       
       configLoaded = true;
     });
@@ -1034,6 +1404,7 @@
   $('#aliyun-btn-save-config').on('click', function () {
     var site_keep = $('#aliyun-config-site-keep').val();
     var db_keep = $('#aliyun-config-db-keep').val();
+    var docker_keep = $('#aliyun-config-docker-keep').val();
     var ext_map = $('#aliyun-config-ext-map').val();
     var exclude_dirs = $('#aliyun-config-exclude-dirs').val();
     
@@ -1056,6 +1427,14 @@
         db_keep = '10';
       }
     }
+    if (docker_keep === null || docker_keep === undefined || docker_keep === '') {
+      docker_keep = '10';
+    } else {
+      docker_keep = String(docker_keep).trim();
+      if (docker_keep === '') {
+        docker_keep = '10';
+      }
+    }
     
     // 确保文本字段不为 null 或 undefined
     if (ext_map === null || ext_map === undefined) {
@@ -1068,11 +1447,17 @@
     var config = {
       site_keep: String(site_keep),
       db_keep: String(db_keep),
+      docker_keep: String(docker_keep),
       ext_map: String(ext_map),
       exclude_dirs: String(exclude_dirs)
     };
+    $.extend(config, collectWebhookConfig());
     
-    console.log('保存配置：', config);
+    var logged = $.extend({}, config);
+    if (logged.webhook_url) {
+      logged.webhook_url = '(hidden)';
+    }
+    console.log('保存配置：', logged);
     api('save_config', config, function (res) {
       console.log('保存配置响应：', res);
       if (res.status) {
@@ -1094,15 +1479,35 @@
     }
     $('#aliyun-config-site-keep').val('10');
     $('#aliyun-config-db-keep').val('10');
+    $('#aliyun-config-docker-keep').val('10');
     $('#aliyun-config-ext-map').val('');
     $('#aliyun-config-exclude-dirs').val('');
+    applyWebhookConfig({
+      webhook_enabled: '0',
+      webhook_type: 'wecom',
+      webhook_url: '',
+      webhook_on_success: '1',
+      webhook_on_failure: '1',
+      webhook_on_exception: '1',
+      webhook_on_summary: '1',
+      webhook_mention_all: '0'
+    });
     
     // 保存默认配置
     var config = {
       site_keep: '10',
       db_keep: '10',
+      docker_keep: '10',
       ext_map: '',
-      exclude_dirs: ''
+      exclude_dirs: '',
+      webhook_enabled: '0',
+      webhook_type: 'wecom',
+      webhook_url: '',
+      webhook_on_success: '1',
+      webhook_on_failure: '1',
+      webhook_on_exception: '1',
+      webhook_on_summary: '1',
+      webhook_mention_all: '0'
     };
     
     api('save_config', config, function (res) {
@@ -1113,6 +1518,23 @@
         }, 500);
       } else {
         layer && layer.msg ? layer.msg('恢复默认配置失败', { icon: 2 }) : alert('恢复默认配置失败');
+      }
+    });
+  });
+
+  $('#aliyun-config-webhook-type').on('change', syncWebhookHint);
+
+  $('#aliyun-btn-test-webhook').on('click', function () {
+    var payload = collectWebhookConfig();
+    if (!payload.webhook_url) {
+      layer && layer.msg ? layer.msg('请先填写 Webhook 地址', { icon: 2 }) : alert('请先填写 Webhook 地址');
+      return;
+    }
+    api('test_webhook', payload, function (res) {
+      if (res.status) {
+        layer && layer.msg ? layer.msg(res.msg || '测试通知已发送', { icon: 1 }) : alert(res.msg || '测试通知已发送');
+      } else {
+        layer && layer.msg ? layer.msg(res.msg || '测试通知发送失败', { icon: 2 }) : alert(res.msg || '测试通知发送失败');
       }
     });
   });
@@ -1157,10 +1579,27 @@
             $('#aliyun-version-changelog-content').text(changelog);
             $('#aliyun-version-changelog').show();
           }
+          $('#aliyun-version-download').show();
           if (downloadUrl) {
-            $('#aliyun-version-download-link').attr('href', downloadUrl);
-            $('#aliyun-version-download').show();
+            $('#aliyun-version-download-link').attr('href', downloadUrl).show();
+          } else {
+            $('#aliyun-version-download-link').hide();
           }
+          $('#aliyun-btn-update-now').off('click').on('click', function () {
+            var sure = window.confirm('将用线上的新版本覆盖当前插件。登录状态和备份配置会保留。');
+            if (!sure) return;
+            var btn = $(this);
+            btn.text('正在更新...');
+            api('update_plugin', {}, function (up) {
+              btn.text('立即更新');
+              if (up.status) {
+                layer && layer.msg ? layer.msg(up.msg || '更新完成，请刷新页面', { icon: 1 }) : alert(up.msg || '更新完成，请刷新页面');
+                setTimeout(function () { window.location.reload(); }, 800);
+              } else {
+                layer && layer.msg ? layer.msg(up.msg || '更新失败', { icon: 2 }) : alert(up.msg || '更新失败');
+              }
+            });
+          });
         } else {
           // 已是最新版本
           $('#aliyun-version-message').html(

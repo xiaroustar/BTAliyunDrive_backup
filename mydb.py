@@ -10,11 +10,49 @@ setup_path = '/www/server/panel/plugin/aliyundrive_backup'
 os.chdir(basedir)
 
 
+def plugin_data_dir(path=None):
+    """登录和备份配置放在插件目录外面，覆盖安装删目录时不会一起被删。"""
+    if path:
+        target = path
+    elif os.path.isdir("/www/server/panel"):
+        target = "/www/server/panel/data/aliyundrive_backup"
+    else:
+        target = os.path.join(basedir, "data")
+    try:
+        os.makedirs(target, exist_ok=True)
+    except Exception:
+        pass
+    return target
+
+
+def migrate_plugin_file(name, legacy_dir=None, data_dir=None):
+    """
+    把插件目录里的旧文件拷到 data 目录。
+    两边都有时保留更新的那份。
+    """
+    import shutil
+    legacy_dir = legacy_dir or setup_path
+    dest_dir = plugin_data_dir(data_dir)
+    dest = os.path.join(dest_dir, name)
+    src = os.path.join(legacy_dir, name)
+    src_ok = os.path.isfile(src) and os.path.getsize(src) > 0
+    dest_ok = os.path.isfile(dest) and os.path.getsize(dest) > 0
+    try:
+        if src_ok and (not dest_ok or os.path.getmtime(src) > os.path.getmtime(dest) + 1):
+            shutil.copy2(src, dest)
+            dest_ok = os.path.isfile(dest) and os.path.getsize(dest) > 0
+    except Exception:
+        pass
+    if dest_ok or os.path.isdir(dest_dir):
+        return dest
+    return src if src_ok else dest
+
+
 class Sql():
     """
     轻量版 sqlite 封装，用于在插件内保存站点备份配置等信息。
     说明：
-    - 数据库文件：/www/server/panel/plugin/aliyundrive_backup/aliyundrive_backup.db
+    - 数据库文件：/www/server/panel/data/aliyundrive_backup/aliyundrive_backup.db
     - 本插件主要使用的表：
         web(sites_id INTEGER PRIMARY KEY, name TEXT, path TEXT, create_time TEXT)
     """
@@ -28,7 +66,7 @@ class Sql():
     __OPT_PARAM = ()
 
     def __init__(self):
-        self.__DB_FILE = os.path.join(setup_path, 'aliyundrive_backup.db')
+        self.__DB_FILE = migrate_plugin_file('aliyundrive_backup.db', setup_path)
         self._ensure_db()
 
     def _ensure_db(self):
@@ -66,6 +104,23 @@ class Sql():
                 val TEXT
             );
         """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS docker (
+                target_id TEXT PRIMARY KEY,
+                name TEXT,
+                kind TEXT,
+                path TEXT,
+                create_time TEXT
+            );
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS path (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                path TEXT UNIQUE,
+                name TEXT,
+                create_time TEXT
+            );
+        """)
         conn.commit()
         conn.close()
 
@@ -97,7 +152,9 @@ class Sql():
             return "error: " + str(ex)
 
     def table(self, table):
+        # 每次换表都清掉上一次的 where/order/limit，避免查询条件串到下一次
         self.__DB_TABLE = table
+        self.__close()
         return self
 
     def where(self, where, param):
@@ -170,6 +227,7 @@ class Sql():
             self.__close()
             return data
         except Exception as ex:
+            self.__close()
             return "error: " + str(ex)
 
     def get(self):
@@ -210,6 +268,12 @@ class Sql():
             self.__DB_CONN.commit()
             return row_id
         except Exception as ex:
+            try:
+                if self.__DB_CONN:
+                    self.__DB_CONN.rollback()
+            except Exception:
+                pass
+            self.__close()
             return "error: " + str(ex)
 
     def delete(self, id=None):
