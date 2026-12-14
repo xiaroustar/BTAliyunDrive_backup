@@ -208,7 +208,7 @@
                 勾选容器、Compose 编排或存储卷。容器和编排会带上数据卷；存储卷只打包挂载点，对应面板里的存储卷备份。不包含镜像层。
               </div>
               <div class="aliyun-row" style="margin-top:10px; color:#666; font-size:12px;">
-                已勾选的编排项目会覆盖它下面的容器，那些容器不会再单独打一份。一键全选不会勾上 64 位匿名卷。没有文件的存储卷会跳过，不记成备份成功。
+                已勾选的编排项目会连同它的数据卷打进同一个包，这些卷不再单独上传。一键全选不会勾上 64 位匿名卷。没有文件的存储卷会跳过，不记成备份成功。
               </div>
               <div class="aliyun-row" style="margin-top:10px;">
                 <span class="aliyun-btn" id="aliyun-btn-refresh-docker">刷新列表</span>

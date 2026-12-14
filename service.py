@@ -337,31 +337,40 @@ def _path_has_payload(path):
     return False
 
 
+def _remember_packed_volumes(covered, packed_volumes, kind, show_name):
+    """编排或容器上传成功后，记下已经打进去的卷，避免再单独传一份。"""
+    if kind not in ("compose", "container"):
+        return
+    label = ("编排 " if kind == "compose" else "容器 ") + str(show_name or "")
+    for vol_name in packed_volumes or []:
+        if vol_name and vol_name not in covered:
+            covered[vol_name] = label
+
+
 def archive_docker_target(target, archive_path):
     """打包 Compose 项目目录，以及容器数据卷。不打包镜像层。"""
+    import json
+    import shutil
     import tarfile
     kind = target.get("kind")
     name = target.get("name") or "docker"
     inspects = []
     compose_path = target.get("path") or ""
-    if kind == "volume":
-        sources, skipped = backup_targets.plan_docker_backup("volume", [], compose_path)
-    elif kind == "compose":
+    packed_volumes = []
+    if kind == "compose":
         for cid in backup_targets.compose_container_ids(name):
             try:
                 inspects.append(backup_targets.docker_inspect_one(cid))
             except Exception as exc:
                 print("读取容器 {} 信息失败: {}".format(cid, exc))
-    else:
+    elif kind != "volume":
         cid = target.get("container_id") or str(target.get("target_id") or "").split(":", 1)[-1]
         inspects.append(backup_targets.docker_inspect_one(cid))
     sources, skipped = backup_targets.plan_docker_backup(kind, inspects, compose_path)
     useful = [item for item in sources if _path_has_payload(item.get("path") or "")]
     if not useful:
-        return False, "skip:没有文件可打包，已跳过", skipped
+        return False, "skip:没有文件可打包，已跳过", skipped, []
     meta_dir = archive_path + ".meta"
-    import json
-    import shutil
     try:
         os.makedirs(meta_dir, exist_ok=True)
         with open(os.path.join(meta_dir, "inspect.json"), "w", encoding="utf-8") as handle:
@@ -376,13 +385,15 @@ def archive_docker_target(target, archive_path):
                     skipped.append(path + "（不存在）")
                     continue
                 tar.add(path, arcname=item["arcname"], recursive=True)
+                arcname = str(item.get("arcname") or "")
+                if arcname.startswith("volumes/"):
+                    packed_volumes.append(arcname.split("/", 1)[1])
         if not os.path.exists(archive_path) or os.path.getsize(archive_path) == 0:
-            return False, "打包结果为空", skipped
-        return True, "", skipped
+            return False, "打包结果为空", skipped, []
+        return True, "", skipped, packed_volumes
     except Exception as exc:
-        return False, str(exc), skipped
+        return False, str(exc), skipped, []
     finally:
-        import shutil
         if os.path.isdir(meta_dir):
             shutil.rmtree(meta_dir, ignore_errors=True)
 
@@ -993,6 +1004,9 @@ def _run_backup(backup_main, notifier, only_kind="", only_target=""):
             enabled_compose.add(item.get("name"))
     if dockers:
         print("\n找到 {} 个需要备份的 Docker 目标".format(len(dockers)))
+    kind_order = {"compose": 0, "container": 1, "volume": 2}
+    dockers.sort(key=lambda row: kind_order.get(row.get("kind") if isinstance(row, dict) else "", 9))
+    covered_volumes = {}
     for item in dockers:
         if not isinstance(item, dict):
             continue
@@ -1012,14 +1026,19 @@ def _run_backup(backup_main, notifier, only_kind="", only_target=""):
                 if project and project in enabled_compose:
                     print("容器 {} 属于已启用的编排 {}，跳过单独备份".format(target_name, project))
                     continue
-            date_str = backup_main.get_time("%Y%m%d%H%M%S")
             show_name = target_name
             if backup_targets.is_anonymous_volume(target_name):
                 show_name = "anon_" + target_name[:12]
+            if kind == "volume" and target_name in covered_volumes:
+                owner = covered_volumes[target_name]
+                print("存储卷 {} 的数据已经打进{}，跳过单独上传".format(show_name, owner))
+                backup_main.add_log("备份Docker", "存储卷 {} 已包含在{}，跳过".format(show_name, owner))
+                continue
+            date_str = backup_main.get_time("%Y%m%d%H%M%S")
             safe_name = _safe_backup_name(show_name)
             archive_name = "{}_{}_{}.tar.gz".format(safe_name, kind, date_str)
             archive_path = _inside_runtime(archive_name)
-            ok_pack, pack_err, skipped = archive_docker_target(item, archive_path)
+            ok_pack, pack_err, skipped, packed_volumes = archive_docker_target(item, archive_path)
             if skipped:
                 print("Docker 备份跳过的路径: {}".format("；".join(skipped[:8])))
             if not ok_pack and str(pack_err).startswith("skip:"):
@@ -1044,7 +1063,7 @@ def _run_backup(backup_main, notifier, only_kind="", only_target=""):
                 note("failure", "Docker 备份失败", pack_err, target_name, "docker")
                 continue
             archive_size = os.path.getsize(archive_path)
-            print("Docker 打包完成，大小 {} MB".format(round(archive_size / 1024 / 1024, 2)))
+            print("Docker 打包完成，大小 {}".format(_format_bytes(archive_size)))
             docker_root = ensure_folder_in_drive(backup_main, backup_root_id, "docker", drive_id, access_token)
             if not docker_root:
                 note("warning", "Docker 目录创建失败", "无法创建 docker 目录，本次改传到备份根目录", target_name, "docker")
@@ -1060,11 +1079,12 @@ def _run_backup(backup_main, notifier, only_kind="", only_target=""):
             )
             if success:
                 backup_main.add_log("备份Docker", "成功上传 {} {}".format(kind, target_name))
+                _remember_packed_volumes(covered_volumes, packed_volumes, kind, show_name)
                 note(
                     "success",
                     "Docker 备份成功",
                     "文件 {}，大小 {}".format(archive_name, _format_bytes(archive_size)),
-                    target_name,
+                    show_name,
                     "docker",
                 )
                 if docker_keep > 0:
