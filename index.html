@@ -208,7 +208,7 @@
                 勾选容器、Compose 编排或存储卷。容器和编排会带上数据卷；存储卷只打包挂载点，对应面板里的存储卷备份。不包含镜像层。
               </div>
               <div class="aliyun-row" style="margin-top:10px; color:#666; font-size:12px;">
-                已勾选的编排项目会覆盖它下面的容器，那些容器不会再单独打一份。挂到系统目录（如 /、/etc、/www/server）上的路径会被跳过。
+                已勾选的编排项目会覆盖它下面的容器，那些容器不会再单独打一份。一键全选不会勾上 64 位匿名卷。没有文件的存储卷会跳过，不记成备份成功。
               </div>
               <div class="aliyun-row" style="margin-top:10px;">
                 <span class="aliyun-btn" id="aliyun-btn-refresh-docker">刷新列表</span>
@@ -966,9 +966,10 @@ bower_components</textarea>
       var html = '';
       targets.forEach(function (item) {
         var checked = item.backup_status === 1 ? 'checked' : '';
-        var kindText = item.kind === 'compose' ? '编排' : (item.kind === 'volume' ? '存储卷' : '容器');
+        var kindText = item.kind === 'compose' ? '编排' : (item.kind === 'volume' ? (item.anonymous ? '匿名卷' : '存储卷') : '容器');
+        var showName = item.anonymous ? ('匿名卷 ' + String(item.name || '').slice(0, 12)) : (item.name || '');
         html += '<tr>' +
-          '<td>' + $('<div>').text(item.name || '').html() + '</td>' +
+          '<td>' + $('<div>').text(showName).html() + '</td>' +
           '<td>' + kindText + '</td>' +
           '<td style="max-width:260px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="' + $('<div>').text((item.detail || '') + ' ' + (item.path || '')).html() + '">' +
             $('<div>').text(item.detail || item.path || '').html() + '</td>' +
@@ -988,6 +989,10 @@ bower_components</textarea>
     var items = [];
     $('.aliyun-docker-switch').each(function () {
       var $checkbox = $(this);
+      var volumeName = $checkbox.attr('data-name') || '';
+      if (status === 1 && $checkbox.attr('data-kind') === 'volume' && /^[a-f0-9]{64}$/i.test(volumeName)) {
+        return;
+      }
       items.push({
         target_id: $checkbox.attr('data-target-id') || '',
         target_name: $checkbox.attr('data-name') || '',

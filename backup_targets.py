@@ -236,6 +236,14 @@ def parse_docker_ps(text):
     return items
 
 
+def is_anonymous_volume(name):
+    """Docker 自动生成的匿名卷名是 64 位十六进制。"""
+    text = str(name or "").strip()
+    if len(text) != 64:
+        return False
+    return all(ch in "0123456789abcdefABCDEF" for ch in text)
+
+
 def parse_volume_ls(text):
     """对应面板 /btdocker/volume/get_volume_list 与 /btdocker/backup/backup_volume。"""
     items = []
@@ -255,13 +263,15 @@ def parse_volume_ls(text):
         mount = str(row.get("Mountpoint") or row.get("mountpoint") or "").strip()
         if not mount:
             mount = "/var/lib/docker/volumes/{}/_data".format(name)
+        anonymous = is_anonymous_volume(name)
         items.append({
             "target_id": "volume:" + name,
             "kind": "volume",
             "name": name,
             "path": mount,
             "container_id": "",
-            "detail": mount,
+            "anonymous": anonymous,
+            "detail": "匿名卷，一键全选不会勾上" if anonymous else mount,
         })
     return items
 

@@ -2685,6 +2685,7 @@ except Exception as e:
         ext_map: 排除的扩展名列表（可选）
         exclude_dirs: 排除的目录名列表（可选）
         """
+        self.last_zip_error = ""
         try:
             import zipfile
             filelists = []
@@ -2706,7 +2707,15 @@ except Exception as e:
                 filelists.append(os.path.abspath(sfile))
 
             if not filelists:
-                print("警告：没有找到需要压缩的文件（目录可能为空或无权限访问）")
+                if os.path.isdir(sfile):
+                    try:
+                        os.listdir(sfile)
+                        self.last_zip_error = "目录里没有可备份的文件。目录可能是空的，或排除规则把文件都滤掉了"
+                    except OSError as exc:
+                        self.last_zip_error = "无法读取目录：{}".format(exc)
+                else:
+                    self.last_zip_error = "路径不存在或不是可压缩的文件"
+                print(self.last_zip_error)
                 return False
 
             print("找到 {} 个文件需要压缩".format(len(filelists)))
@@ -2717,7 +2726,8 @@ except Exception as e:
                 try:
                     os.makedirs(dfile_dir)
                 except Exception as e:
-                    print("创建目标目录失败: {}".format(e))
+                    self.last_zip_error = "无法创建压缩文件目录：{}".format(e)
+                    print(self.last_zip_error)
                     return False
 
             # 检查目标文件是否可写
@@ -2727,7 +2737,8 @@ except Exception as e:
                 test_f.close()
                 os.remove(dfile)
             except Exception as e:
-                print("无法写入目标文件 {}: {}".format(dfile, e))
+                self.last_zip_error = "无法写入压缩文件：{}".format(e)
+                print(self.last_zip_error)
                 return False
 
             f = zipfile.ZipFile(dfile, 'w', zipfile.ZIP_DEFLATED, allowZip64=True)
@@ -2794,12 +2805,14 @@ except Exception as e:
             
             # 验证文件确实存在且大小大于 0
             if not os.path.exists(dfile):
-                print("错误：压缩文件创建失败，文件不存在: {}".format(dfile))
+                self.last_zip_error = "压缩文件没有生成"
+                print(self.last_zip_error)
                 return False
             
             file_size = os.path.getsize(dfile)
             if file_size == 0:
-                print("错误：压缩文件大小为 0: {}".format(dfile))
+                self.last_zip_error = "压缩结果是空文件"
+                print(self.last_zip_error)
                 try:
                     os.remove(dfile)
                 except:
@@ -2810,7 +2823,8 @@ except Exception as e:
                 print("警告：跳过了 {} 个无法编码的文件".format(skip_count))
             
             if success_count == 0:
-                print("警告：没有成功压缩任何文件")
+                self.last_zip_error = "没有成功写入任何文件，跳过了 {} 个无法读取或无法编码的文件".format(skip_count)
+                print(self.last_zip_error)
                 try:
                     os.remove(dfile)
                 except:
@@ -2824,9 +2838,13 @@ except Exception as e:
         except Exception as e:
             try:
                 safe_msg = str(e).encode('utf-8', errors='replace').decode('utf-8', errors='replace')
-                print("Zip 压缩异常: {}".format(safe_msg))
-            except:
-                print("Zip 压缩异常（无法显示错误信息）")
+            except Exception:
+                safe_msg = "无法显示错误信息"
+            if "No space" in safe_msg or "No space left" in safe_msg:
+                self.last_zip_error = "磁盘空间不足，压缩写到一半失败：{}".format(safe_msg)
+            else:
+                self.last_zip_error = "压缩异常：{}".format(safe_msg)
+            print(self.last_zip_error)
             try:
                 import traceback
                 traceback.print_exc()

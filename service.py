@@ -315,6 +315,28 @@ def dump_database_engine(engine, panel_row, mysql_port, mysql_root, out_file):
     return False, "暂不支持的数据库类型"
 
 
+def _path_has_payload(path):
+    """目录里至少有一个非空文件，才值得打进备份包。"""
+    if os.path.isfile(path) and not os.path.islink(path):
+        try:
+            return os.path.getsize(path) > 0
+        except OSError:
+            return False
+    if not os.path.isdir(path):
+        return False
+    for root, _dirs, files in os.walk(path, followlinks=False):
+        for name in files:
+            file_path = os.path.join(root, name)
+            if os.path.islink(file_path):
+                continue
+            try:
+                if os.path.getsize(file_path) > 0:
+                    return True
+            except OSError:
+                continue
+    return False
+
+
 def archive_docker_target(target, archive_path):
     """打包 Compose 项目目录，以及容器数据卷。不打包镜像层。"""
     import tarfile
@@ -334,8 +356,9 @@ def archive_docker_target(target, archive_path):
         cid = target.get("container_id") or str(target.get("target_id") or "").split(":", 1)[-1]
         inspects.append(backup_targets.docker_inspect_one(cid))
     sources, skipped = backup_targets.plan_docker_backup(kind, inspects, compose_path)
-    if not sources and not inspects:
-        return False, "没有可备份的内容", skipped
+    useful = [item for item in sources if _path_has_payload(item.get("path") or "")]
+    if not useful:
+        return False, "skip:没有文件可打包，已跳过", skipped
     meta_dir = archive_path + ".meta"
     import json
     import shutil
@@ -347,7 +370,7 @@ def archive_docker_target(target, archive_path):
             json.dump({"name": name, "kind": kind, "path": compose_path}, handle, ensure_ascii=False)
         with tarfile.open(archive_path, "w:gz") as tar:
             tar.add(meta_dir, arcname="meta")
-            for item in sources:
+            for item in useful:
                 path = item["path"]
                 if not os.path.exists(path):
                     skipped.append(path + "（不存在）")
@@ -675,9 +698,10 @@ def _run_backup(backup_main, notifier, only_kind="", only_target=""):
             # 应用文件过滤配置
             is_zip = backup_main.Zip(site_path, zip_path, ext_map=ext_map, exclude_dirs=exclude_dirs)
             if not is_zip:
-                print("压缩失败，请检查站点目录权限和磁盘空间")
-                backup_main.add_log("备份网站", "站点 {} 压缩失败，请检查目录权限和磁盘空间".format(site_name))
-                note("failure", "站点备份失败", "压缩失败，请检查目录权限和磁盘空间", site_name, "site")
+                reason = getattr(backup_main, "last_zip_error", "") or "压缩失败，请检查目录权限和磁盘空间"
+                print(reason)
+                backup_main.add_log("备份网站", "站点 {} {}".format(site_name, reason))
+                note("failure", "站点备份失败", reason, site_name, "site")
                 continue
 
             # 等待文件系统同步，最多重试 5 次
@@ -989,12 +1013,32 @@ def _run_backup(backup_main, notifier, only_kind="", only_target=""):
                     print("容器 {} 属于已启用的编排 {}，跳过单独备份".format(target_name, project))
                     continue
             date_str = backup_main.get_time("%Y%m%d%H%M%S")
-            safe_name = _safe_backup_name(target_name)
+            show_name = target_name
+            if backup_targets.is_anonymous_volume(target_name):
+                show_name = "anon_" + target_name[:12]
+            safe_name = _safe_backup_name(show_name)
             archive_name = "{}_{}_{}.tar.gz".format(safe_name, kind, date_str)
             archive_path = _inside_runtime(archive_name)
             ok_pack, pack_err, skipped = archive_docker_target(item, archive_path)
             if skipped:
                 print("Docker 备份跳过的路径: {}".format("；".join(skipped[:8])))
+            if not ok_pack and str(pack_err).startswith("skip:"):
+                reason = str(pack_err).split(":", 1)[-1]
+                print("跳过 {}：{}".format(target_name, reason))
+                backup_main.add_log("备份Docker", "{} {} {}".format(kind, show_name, reason))
+                notifier.warnings.append({
+                    "level": "warning",
+                    "title": "跳过空备份",
+                    "content": reason,
+                    "target": show_name,
+                    "target_type": "docker",
+                })
+                try:
+                    if os.path.exists(archive_path):
+                        os.remove(archive_path)
+                except OSError:
+                    pass
+                continue
             if not ok_pack:
                 backup_main.add_log("备份Docker", "{} {} 打包失败: {}".format(kind, target_name, pack_err))
                 note("failure", "Docker 备份失败", pack_err, target_name, "docker")
@@ -1019,7 +1063,7 @@ def _run_backup(backup_main, notifier, only_kind="", only_target=""):
                 note(
                     "success",
                     "Docker 备份成功",
-                    "文件 {}，大小 {} MB".format(archive_name, round(archive_size / 1024 / 1024, 2)),
+                    "文件 {}，大小 {}".format(archive_name, _format_bytes(archive_size)),
                     target_name,
                     "docker",
                 )
@@ -1107,8 +1151,9 @@ def _run_backup(backup_main, notifier, only_kind="", only_target=""):
                     continue
                 is_zip = backup_main.Zip(checked, zip_path, ext_map=ext_map, exclude_dirs=exclude_dirs)
                 if not is_zip or not os.path.exists(zip_path) or os.path.getsize(zip_path) == 0:
-                    backup_main.add_log("备份目录", "目录 {} 压缩失败".format(checked))
-                    note("failure", "目录备份失败", "压缩失败，请检查目录权限和磁盘空间", checked, "path")
+                    reason = getattr(backup_main, "last_zip_error", "") or "压缩失败，请检查目录权限和磁盘空间"
+                    backup_main.add_log("备份目录", "{} {}".format(checked, reason))
+                    note("failure", "目录备份失败", reason, checked, "path")
                     continue
                 zip_size = os.path.getsize(zip_path)
                 path_root = ensure_folder_in_drive(backup_main, backup_root_id, "path", drive_id, access_token)
