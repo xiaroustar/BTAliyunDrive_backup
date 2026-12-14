@@ -1009,7 +1009,14 @@ bower_components</textarea>
         layer && layer.msg ? layer.msg(res.msg || '操作失败', { icon: 2 }) : alert(res.msg || '操作失败');
         return;
       }
-      $('.aliyun-docker-switch').prop('checked', status === 1);
+      $('.aliyun-docker-switch').each(function () {
+        var $checkbox = $(this);
+        var volumeName = $checkbox.attr('data-name') || '';
+        if (status === 1 && $checkbox.attr('data-kind') === 'volume' && /^[a-f0-9]{64}$/i.test(volumeName)) {
+          return;
+        }
+        $checkbox.prop('checked', status === 1);
+      });
       if (layer && layer.msg) layer.msg(res.msg || '操作成功', { icon: 1, time: 1200 });
     });
   }
