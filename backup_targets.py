@@ -331,6 +331,20 @@ def discover_docker():
     return unique, hint
 
 
+def compose_project_of_name(name, projects):
+    """容器名以编排项目名加连字符开头时，认为它属于该编排。取最长匹配。"""
+    text = str(name or "")
+    matched = ""
+    for project in projects or []:
+        project = str(project or "").strip()
+        if not project:
+            continue
+        if text == project or text.startswith(project + "-"):
+            if len(project) > len(matched):
+                matched = project
+    return matched
+
+
 def docker_inspect_one(container_id):
     import subprocess
     proc = subprocess.run(

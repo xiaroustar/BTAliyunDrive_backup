@@ -237,7 +237,30 @@ def _read_local_version():
         version = str(info_data.get("versions") or version)
     except Exception:
         pass
-    return version
+        return version
+
+def _proxy_headers(server_id=None):
+    sid = server_id or _get_server_id()
+    return {
+        "X-BT-Server-ID": sid,
+        "X-BT-Plugin-Version": _read_local_version(),
+    }
+
+def _report_plugin_version():
+    """告诉中转站当前插件版本。失败不影响登录和备份。"""
+    if requests is None:
+        return
+    try:
+        server_id = _get_server_id()
+        requests.post(
+            PROXY_URL + "/report_version.php",
+            json={"server_id": server_id, "plugin_version": _read_local_version()},
+            headers=_proxy_headers(server_id),
+            timeout=8,
+            verify=False,
+        )
+    except Exception:
+        pass
 
 def _update_zip_members(zf):
     files = []
@@ -485,7 +508,7 @@ def _get_valid_token(auto_refresh=True, force_refresh=False):
             "refresh_token": refresh_token,
             "server_id": server_id,
         }
-        headers = {"X-BT-Server-ID": server_id}
+        headers = _proxy_headers(server_id)
         resp = requests.post(url, json=payload, headers=headers, timeout=10, verify=False)
         if resp.status_code != 200:
             # 尝试解析错误信息，便于排查
@@ -1212,7 +1235,7 @@ class aliyundrive_backup_main:
                 "style": "folder",
                 "server_id": server_id
             }
-            headers = {"X-BT-Server-ID": server_id}
+            headers = _proxy_headers(server_id)
             resp = requests.post(url, json=payload, headers=headers, timeout=10, verify=False)
             if resp.status_code != 200:
                 return _public_return(False, "获取二维码失败，HTTP 状态码: {}".format(resp.status_code))
@@ -1266,7 +1289,7 @@ class aliyundrive_backup_main:
             # 使用中转接口查询登录状态
             url = PROXY_URL + "/oauth/qrcode/{}/status".format(login_id)
             server_id = _get_server_id()
-            headers = {"X-BT-Server-ID": server_id}
+            headers = _proxy_headers(server_id)
             resp = requests.get(url, headers=headers, timeout=10, verify=False)
             if resp.status_code != 200:
                 return _public_return(False, "查询登录状态失败，HTTP 状态码: {}".format(resp.status_code))
@@ -1302,7 +1325,7 @@ class aliyundrive_backup_main:
                     "grant_type": "authorization_code",
                     "server_id": server_id
                 }
-                headers = {"X-BT-Server-ID": server_id}
+                headers = _proxy_headers(server_id)
                 t_resp = requests.post(token_url, json=token_payload, headers=headers, timeout=10, verify=False)
                 if t_resp.status_code != 200:
                     # 把错误码和 message 一并返回，便于排查
@@ -3400,6 +3423,10 @@ except Exception as e:
         if not logined:
             msg = "尚未登录，请先扫码登录"
         
+        try:
+            _report_plugin_version()
+        except Exception:
+            pass
         return _public_return(True, msg, {
             "logined": logined,
             "version": version,

@@ -2,7 +2,7 @@
   "title": "阿里云盘免费备份插件",
   "name": "aliyundrive_backup",
   "ps": "备份网站/数据库到阿里云盘（明心安备）",
-  "versions": "1.11",
+  "versions": "1.12",
   "not_substituted": [
     "token.json",
     "server_id.json",

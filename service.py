@@ -31,7 +31,7 @@ except ImportError:
     sys.exit(1)
 
 try:
-    from aliyundrive_backup_main import aliyundrive_backup_main, _get_valid_token, _load_token, _server_ip, WebhookNotifier, effective_exclude_dirs
+    from aliyundrive_backup_main import aliyundrive_backup_main, _get_valid_token, _load_token, _server_ip, _report_plugin_version, WebhookNotifier, effective_exclude_dirs
     import backup_targets
 except ImportError:
     print("无法导入 aliyundrive_backup_main 模块")
@@ -561,6 +561,10 @@ def main():
 
     ensure_runtime_dir()
     backup_main = aliyundrive_backup_main()
+    try:
+        _report_plugin_version()
+    except Exception as exc:
+        print("上报插件版本失败: {}".format(exc))
     notifier = WebhookNotifier.from_main(backup_main)
     try:
         _run_backup(backup_main, notifier, only_kind, only_target)
@@ -1015,6 +1019,11 @@ def _run_backup(backup_main, notifier, only_kind="", only_target=""):
         print("\n开始备份 Docker {} {}".format(kind, target_name))
         try:
             if kind == "container":
+                owner = backup_targets.compose_project_of_name(target_name, enabled_compose)
+                if owner:
+                    print("容器 {} 属于已启用的编排 {}，跳过单独备份".format(target_name, owner))
+                    backup_main.add_log("备份Docker", "容器 {} 已包含在编排 {}，跳过".format(target_name, owner))
+                    continue
                 cid = str(item.get("target_id") or "").split(":", 1)[-1]
                 try:
                     info = backup_targets.docker_inspect_one(cid)
