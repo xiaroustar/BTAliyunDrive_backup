@@ -1937,9 +1937,46 @@ class aliyundrive_backup_main:
             for row in rows:
                 if isinstance(row, dict) and row.get("target_id"):
                     enabled[row.get("target_id")] = row
+        current_ids = set(item.get("target_id") for item in targets if isinstance(item, dict))
+        by_name = {}
+        for item in targets:
+            if isinstance(item, dict) and item.get("kind") == "container" and item.get("name"):
+                by_name[item.get("name")] = item
+        if isinstance(rows, list):
+            for row in rows:
+                if not isinstance(row, dict) or row.get("kind") != "container":
+                    continue
+                old_id = row.get("target_id")
+                if not old_id or old_id in current_ids:
+                    continue
+                current = by_name.get(row.get("name"))
+                if not current:
+                    continue
+                self._retarget_container(old_id, current.get("target_id"), row.get("name") or current.get("name"), row.get("path") or "")
+                enabled.pop(old_id, None)
+                enabled[current.get("target_id")] = row
         for item in targets:
             item["backup_status"] = 1 if item.get("target_id") in enabled else 0
         return _public_return(True, err or "获取 Docker 列表成功。", {"targets": targets, "hint": err})
+
+    def _retarget_container(self, old_id, new_id, name, path=""):
+        """容器重建后，把备份记录改到新的容器编号。"""
+        old_id = str(old_id or "").strip()
+        new_id = str(new_id or "").strip()
+        if not old_id or not new_id or old_id == new_id:
+            return
+        try:
+            self.Db("docker").where("target_id=?", old_id).delete()
+            exists = self.Db("docker").where("target_id=?", new_id).find()
+            if exists:
+                return
+            date_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+            self.Db("docker").add(
+                "target_id,name,kind,path,create_time",
+                (new_id, name or new_id.split(":", 1)[-1], "container", path or "", date_time),
+            )
+        except Exception as exc:
+            print("更新容器备份编号失败: {}".format(exc))
 
     def sw_docker(self, get):
         """开启或关闭一个容器 / Compose 项目的备份。"""
@@ -3209,7 +3246,7 @@ except Exception as e:
                         length = 0
                     uploaded = False
                     last_status = None
-                    for _attempt in range(3):
+                    for attempt in range(5):
                         upload_url = url_map.get(part_number)
                         if not upload_url:
                             found, err = self._part_upload_urls(resp_drive_id, file_id, upload_id, [part_number])
@@ -3226,9 +3263,12 @@ except Exception as e:
                             return False, "读取本地分片 {}/{} 不完整".format(part_number, part_count), None
                         try:
                             # 预签名地址本身已带签名，不能再加 Authorization 或 Content-Type
-                            put_resp = requests.put(upload_url, data=blob, timeout=(20, 300))
+                            put_resp = requests.put(upload_url, data=blob, timeout=(20, 600))
                         except Exception as e:
                             last_status = _safe_text(e)
+                            print("分片 {}/{} 第 {} 次上传失败: {}".format(part_number, part_count, attempt + 1, last_status))
+                            if attempt < 4:
+                                time.sleep(min(2 ** attempt, 16))
                             found, err = self._part_upload_urls(resp_drive_id, file_id, upload_id, [part_number])
                             if err:
                                 return False, err, None
@@ -3238,12 +3278,15 @@ except Exception as e:
                         if put_resp.status_code in (200, 201):
                             uploaded = True
                             break
+                        print("分片 {}/{} 第 {} 次上传失败，HTTP {}".format(part_number, part_count, attempt + 1, last_status))
+                        if attempt < 4:
+                            time.sleep(min(2 ** attempt, 16))
                         found, err = self._part_upload_urls(resp_drive_id, file_id, upload_id, [part_number])
                         if err:
                             return False, err, None
                         url_map.update(found or {})
                     if not uploaded:
-                        return False, "上传分片 {}/{} 失败，HTTP 状态码: {}".format(
+                        return False, "上传分片 {}/{} 失败：{}".format(
                             part_number, part_count, last_status
                         ), None
                     if part_count <= 20 or part_number == 1 or part_number == part_count or part_number % 10 == 0:

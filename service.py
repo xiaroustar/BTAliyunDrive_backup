@@ -1028,8 +1028,20 @@ def _run_backup(backup_main, notifier, only_kind="", only_target=""):
                 try:
                     info = backup_targets.docker_inspect_one(cid)
                 except Exception as exc:
-                    note("failure", "Docker 备份失败", "读取容器信息失败：{}".format(exc), target_name, "docker")
-                    continue
+                    found = backup_targets.find_container_by_name(target_name)
+                    if not found:
+                        note("failure", "Docker 备份失败", "容器已不存在，旧编号 {}：{}".format(cid[:12], exc), target_name, "docker")
+                        continue
+                    print("容器 {} 已重建，改用新编号 {}".format(target_name, found.get("container_id")))
+                    backup_main._retarget_container(item.get("target_id"), found.get("target_id"), target_name, item.get("path") or "")
+                    item["target_id"] = found.get("target_id")
+                    item["container_id"] = found.get("container_id")
+                    cid = found.get("container_id")
+                    try:
+                        info = backup_targets.docker_inspect_one(cid)
+                    except Exception as again:
+                        note("failure", "Docker 备份失败", "读取容器信息失败：{}".format(again), target_name, "docker")
+                        continue
                 labels = (info.get("Config") or {}).get("Labels") or {}
                 project = labels.get("com.docker.compose.project") or ""
                 if project and project in enabled_compose:

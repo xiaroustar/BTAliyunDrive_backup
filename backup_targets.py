@@ -345,6 +345,26 @@ def compose_project_of_name(name, projects):
     return matched
 
 
+def find_container_by_name(name):
+    """容器重建后编号会变。按当前名字找回还在的那个容器。"""
+    import subprocess
+    wanted = str(name or "").strip()
+    if not wanted or "/" in wanted or "\n" in wanted or "\x00" in wanted:
+        return None
+    proc = subprocess.run(
+        ["docker", "ps", "-a", "--format", "{{json .}}"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=20,
+    )
+    if proc.returncode != 0:
+        return None
+    for item in parse_docker_ps(proc.stdout.decode("utf-8", "replace")):
+        if item.get("name") == wanted:
+            return item
+    return None
+
+
 def docker_inspect_one(container_id):
     import subprocess
     proc = subprocess.run(
